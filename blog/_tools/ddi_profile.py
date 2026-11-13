@@ -145,8 +145,8 @@ MEASURE = f'''
             run waiting on floating-point latency, and wint's extra instructions retire in those gaps. Fib, sandspiel and commanderkeen spend
             {L['fib']['topdown'][2]:.0f}%, {L['sandspiel']['topdown'][2]:.0f}% and {L['commanderkeen']['topdown'][2]:.0f}% of Liftoff's run on
             mispredicts, and wint mispredicts <i>less</i> ({sx(extra('all', 'fib', 2))}, {sx(extra('all', 'sandspiel', 2))} and
-            {sx(extra('all', 'commanderkeen', 2))}). I haven't pinned that down; the likely reason is that the predictors are history-based, and
-            wint's dispatch branches and replicated handlers give each Wasm branch more context than Liftoff's one branch per site. Commanderkeen also
+            {sx(extra('all', 'commanderkeen', 2))}). BBQ, JSC's baseline compiler, mispredicts little on the same three (see "Against JavaScriptCore"), so the branches
+            themselves are predictable: it's Liftoff's code for them that isn't, not wint that's especially good. Commanderkeen also
             retires {xs(xi('all', 'commanderkeen'))} Liftoff's instructions, which I haven't explained either. Every optimization below goes after
             one of the first two kinds of overhead.
         </p>

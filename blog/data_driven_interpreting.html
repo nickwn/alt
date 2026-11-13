@@ -15,19 +15,15 @@
         <style>table.data{border-collapse:collapse;font-size:.78em;line-height:1.35;margin:1.2em 0;width:100%;font-variant-numeric:tabular-nums}table.data th,table.data td{padding:.3em .45em;text-align:right;border-bottom:1px solid var(--line)}table.data th{font-weight:400;color:var(--muted)}table.data td:first-child,table.data th:first-child{text-align:left}.tablewrap{overflow-x:auto}p.prof{border-left:3px solid var(--line);padding-left:.9em}</style>
         <h1>Data Driven Interpreting</h1>
         <p>
-            This is a walk through <i>wint</i>, a WebAssembly interpreter I wrote that runs real programs at
-            1.135&times; the time of V8's baseline JIT compiler, Liftoff, without generating a single byte of machine code at run time.
-            On two of the eight programs I measure, it beats Liftoff outright.
-            The trick, such as it is, is that most of its speed comes from <i>data</i>: profiles of other programs,
-            boiled down into 100,000 handlers compiled into the interpreter ahead of time.
+            This is a walk through <i>wint</i>, a WebAssembly interpreter I wrote (admittedly with no small amount of claude) as a way to learn more about computer architecture.
+            This write up is my way of internalizing these learnings, but with any luck I hope my mysterious reader will learn a thing or two as well.
+            The headline result is pretty impressive: on the <a href="https://github.com/sola-st/wasm-r3">Wasm-R3</a> dataset, this interpreter gets to 1.135&times; the time of V8's baseline JIT compiler, Liftoff, without generating a single byte of machine code at run time.
         </p>
         <p>
-            Every line of the interpreter is in this post, in the order you need it to make sense of the next.
-            That is about 3,850 lines of C and Python, so get comfortable. Each part ends with what its tricks were worth,
-            measured, because a trick you haven't measured is just a vibe.
+            This post has every line of the interpreter and it's supporting files: about 3,850 lines of C and Python, so strap in.
         </p>
 
-        <h2>Why interpret at all?</h2>
+        <h2>Why interpret?</h2>
         <p>
             A JIT compiler turns bytecode into machine code while the program runs. It's fast, and it's also a program that writes
             executable memory based on input from strangers on the internet, which is about as scary as it sounds.
@@ -205,8 +201,8 @@
             run waiting on floating-point latency, and wint's extra instructions retire in those gaps. Fib, sandspiel and commanderkeen spend
             26%, 38% and 52% of Liftoff's run on
             mispredicts, and wint mispredicts <i>less</i> (-21%, -36% and
-            -51%). I haven't pinned that down; the likely reason is that the predictors are history-based, and
-            wint's dispatch branches and replicated handlers give each Wasm branch more context than Liftoff's one branch per site. Commanderkeen also
+            -51%). BBQ, JSC's baseline compiler, mispredicts little on the same three (see "Against JavaScriptCore"), so the branches
+            themselves are predictable: it's Liftoff's code for them that isn't, not wint that's especially good. Commanderkeen also
             retires 0.56&times; Liftoff's instructions, which I haven't explained either. Every optimization below goes after
             one of the first two kinds of overhead.
         </p>
@@ -4875,10 +4871,57 @@ static void patch(void) {
             16 instructions, and shared loops are where pathfinding's and rguistyler's biggest single wins in Part 3 came from.
         </p>
 
+        <h2>Against JavaScriptCore</h2>
+        <p>
+            Liftoff is one engine's idea of a baseline. Safari's engine, JavaScriptCore, runs Wasm in three tiers: <b>IPInt</b>, an interpreter that
+            every function starts in; <b>BBQ</b> ("build bytecode quickly"), a single-pass baseline compiler like Liftoff; and <b>OMG</b>, the optimizing
+            compiler. JSC's interpreter is the interesting one here: it's a production Wasm interpreter, hand-written in JSC's portable assembly, and, as far as I know,
+            what JSC runs where it isn't allowed to compile. The <code>jsc</code> shell that ships with macOS can pin each tier:
+            <code>--useBBQJIT=false --useOMGJIT=false</code> for IPInt alone, and for BBQ alone OMG off, BBQ's tier-up checks off, and a warm-up
+            threshold of 0, so every function moves to BBQ on its first call (as <code>--liftoff-only</code> compiles each function on its first call).
+            Every run of every tier ends with V8's memory hash.
+        </p>
+        <p>
+            Times, interleaved with wint and Liftoff on the same day, best of 3, compile plus run, as a multiple of Liftoff's:
+        </p>
+        <div class="tablewrap"><table class="data"><tr><th>program</th><th>Liftoff, ms</th><th>BBQ</th><th>wint</th><th>IPInt</th></tr><tr><td>bullet</td><td>48.0</td><td>1.53</td><td>1.69</td><td>13.3</td></tr><tr><td>commanderkeen</td><td>2,246.0</td><td>0.81</td><td>0.51</td><td>5.05</td></tr><tr><td>fib</td><td>5,177.4</td><td>0.81</td><td>1.16</td><td>13.8</td></tr><tr><td>funky-kart</td><td>66.2</td><td>1.20</td><td>1.85</td><td>12.4</td></tr><tr><td>mandelbrot</td><td>6,851.3</td><td>1.50</td><td>1.06</td><td>5.55</td></tr><tr><td>pathfinding</td><td>835.5</td><td>0.89</td><td>1.17</td><td>13.6</td></tr><tr><td>rguistyler</td><td>42.3</td><td>1.07</td><td>1.09</td><td>15.5</td></tr><tr><td>sandspiel</td><td>364.2</td><td>0.50</td><td>0.95</td><td>10.1</td></tr><tr><td><b>geomean</b></td><td></td><td><b>0.98</b></td><td><b>1.11</b></td><td><b>10.4</b></td></tr></table></div>
+        <p>
+            BBQ and Liftoff are the same idea with different strengths: 0.98&times; overall, BBQ twice as fast on sandspiel
+            and 1.5&times; slower on mandelbrot. wint is 1.13&times; BBQ. And against the other
+            interpreter, wint is 9.33&times; faster (5.22&times; on commanderkeen to 14.3&times;
+            on rguistyler).
+        </p>
+        <p>
+            Over the run phase, measured the way Liftoff's was (the slope between one run and several of one compiled module):
+        </p>
+        <div class="tablewrap"><table class="data"><tr><th rowspan="2">program</th><th colspan="3">instructions, &times; Liftoff's</th><th colspan="3">cycles, &times; Liftoff's</th><th colspan="4">share of cycles lost to mispredicts</th></tr><tr><th>BBQ</th><th>wint</th><th>IPInt</th><th>BBQ</th><th>wint</th><th>IPInt</th><th>Liftoff</th><th>BBQ</th><th>wint</th><th>IPInt</th></tr><tr><td>bullet</td><td>0.98</td><td>1.67</td><td>11.4</td><td>1.24</td><td>2.17</td><td>17.8</td><td>13%</td><td>5%</td><td>18%</td><td>41%</td></tr><tr><td>commanderkeen</td><td>0.63</td><td>0.56</td><td>7.20</td><td>0.83</td><td>0.53</td><td>5.23</td><td>52%</td><td>25%</td><td>2%</td><td>24%</td></tr><tr><td>fib</td><td>1.04</td><td>1.10</td><td>13.8</td><td>0.82</td><td>1.16</td><td>13.9</td><td>26%</td><td>2%</td><td>5%</td><td>23%</td></tr><tr><td>funky-kart</td><td>0.89</td><td>1.58</td><td>11.0</td><td>0.96</td><td>2.27</td><td>15.3</td><td>14%</td><td>7%</td><td>18%</td><td>41%</td></tr><tr><td>mandelbrot</td><td>0.95</td><td>2.00</td><td>11.9</td><td>1.52</td><td>1.07</td><td>5.50</td><td>0%</td><td>0%</td><td>1%</td><td>37%</td></tr><tr><td>pathfinding</td><td>0.86</td><td>0.84</td><td>10.7</td><td>0.90</td><td>1.16</td><td>13.8</td><td>7%</td><td>3%</td><td>2%</td><td>25%</td></tr><tr><td>rguistyler</td><td>0.94</td><td>0.97</td><td>11.4</td><td>1.12</td><td>1.47</td><td>21.8</td><td>9%</td><td>8%</td><td>4%</td><td>44%</td></tr><tr><td>sandspiel</td><td>0.64</td><td>1.14</td><td>8.69</td><td>0.50</td><td>0.98</td><td>10.7</td><td>38%</td><td>3%</td><td>3%</td><td>45%</td></tr></table></div>
+        <p>
+            <b>IPInt is what this post started from.</b> It interprets Wasm bytecode in place: one dispatch per Wasm instruction, operands on a
+            stack in memory. It retires 7.20&ndash;13.8&times; Liftoff's instructions, where
+            wint retires 0.56&ndash;2.00&times;, and it loses
+            23&ndash;45% of its cycles to mispredicts, where wint loses
+            18% at most. Those are the two costs of Parts 2 and 3: register form takes the stack traffic out
+            (four Wasm instructions become one handler), and superinstructions take the dispatches out. My own first engine, which interpreted
+            bytecode more or less in place, ran at 2.04&times; Liftoff even with superinstructions; IPInt, built for fast startup and small
+            memory rather than peak speed, has neither.
+        </p>
+        <p>
+            <b>BBQ is a check on Liftoff.</b> Earlier, wint mispredicted less than Liftoff on fib, sandspiel and commanderkeen.
+            BBQ settles it: on the same programs it loses 2%, 3% and
+            25% of its cycles to mispredicts, against Liftoff's 26%,
+            38% and 52%. Those programs' branches are predictable; something in the
+            code Liftoff generates for them isn't. That's also most of why wint beats Liftoff on commanderkeen and ties it on sandspiel, and of why
+            BBQ beats Liftoff on all three (and wint on two of them). Mandelbrot is the other way around: BBQ waits in the back end for 84% of its
+            cycles, against Liftoff's 75%, retiring 1.25 instructions a cycle; my guess is longer floating-point dependency chains in its loop, but I haven't
+            read its code. A baseline compiler's speed depends a lot on a few code-generation choices, which is one more reason to compare against
+            two of them.
+        </p>
+
         <h2>Where it lands</h2>
         <p>
             Held out, wint runs at 1.135&times; Liftoff: commanderkeen 0.51&times;, sandspiel 0.96&times;, mandelbrot 1.08&times;, rguistyler 1.13&times;,
             fib 1.17&times;, pathfinding 1.19&times;, bullet 1.71&times; and funky-kart 1.91&times;.
+            That's 1.13&times; JavaScriptCore's baseline compiler, BBQ, and 9.3&times; faster than its interpreter, IPInt.
         </p>
         <p>
             The two slow ones are slow for the reason this whole post is about. Bullet and funky-kart share less with the other programs than anyone else:
