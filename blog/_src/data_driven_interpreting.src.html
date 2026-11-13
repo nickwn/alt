@@ -1,0 +1,955 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <title>Data Driven Interpreting</title>
+        <link rel="icon" type="image/png" href="favicon.ico">
+        <link rel="stylesheet" type="text/css" href="styles/code-style.min.css">
+        <link rel="stylesheet" type="text/css" href="style-simple.css">
+        <script src="highlight.min.js"></script>
+        <script>hljs.highlightAll();</script>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <script src="site.js" defer></script>
+    </head>
+    <body>
+        <style>table.data{border-collapse:collapse;font-size:.78em;line-height:1.35;margin:1.2em 0;width:100%;font-variant-numeric:tabular-nums}table.data th,table.data td{padding:.3em .45em;text-align:right;border-bottom:1px solid var(--line)}table.data th{font-weight:400;color:var(--muted)}table.data td:first-child,table.data th:first-child{text-align:left}.tablewrap{overflow-x:auto}p.prof{border-left:3px solid var(--line);padding-left:.9em}</style>
+        <h1>Data Driven Interpreting</h1>
+        <p>
+            This is a walk through <i>wint</i>, a WebAssembly interpreter I wrote that runs real programs at
+            1.135&times; the time of V8's baseline JIT compiler, Liftoff, without generating a single byte of machine code at run time.
+            On two of the eight programs I measure, it beats Liftoff outright.
+            The trick, such as it is, is that most of its speed comes from <i>data</i>: profiles of other programs,
+            boiled down into 100,000 handlers compiled into the interpreter ahead of time.
+        </p>
+        <p>
+            Every line of the interpreter is in this post, in the order you need it to make sense of the next.
+            That is about 3,850 lines of C and Python, so get comfortable. Each part ends with what its tricks were worth,
+            measured, because a trick you haven't measured is just a vibe.
+        </p>
+
+        <h2>Why interpret at all?</h2>
+        <p>
+            A JIT compiler turns bytecode into machine code while the program runs. It's fast, and it's also a program that writes
+            executable memory based on input from strangers on the internet, which is about as scary as it sounds.
+            JIT bugs are a big slice of browser exploits: when <a href="https://microsoftedge.github.io/edgevr/posts/Super-Duper-Secure-Mode/">Microsoft's Edge team looked</a>, roughly 45% of V8's CVEs were in the JIT,
+            which is why Edge has a mode that turns it off, and why Apple's Lockdown Mode turns off Safari's.
+            iOS doesn't let most apps JIT at all. An interpreter's code is read-only and fixed when you ship it; the program it runs is just data.
+        </p>
+        <p>
+            Interpreters also start instantly, use little memory, and port anywhere a C compiler goes. The catch is speed:
+            the usual expectation is that even a good interpreter is several times slower than a baseline JIT.
+            The question this post chases: how close can a pure interpreter get?
+        </p>
+        <p>
+            WebAssembly turns out to be a great playground for that question. It's a real target that real compilers emit,
+            it has a precise spec, and there is real-world data: <a href="https://github.com/sola-st/wasm-r3">Wasm-R3</a>
+            records real web applications (a physics engine, a Commander Keen port, ffmpeg, SQLite, a pathfinding demo, a falling-sand game)
+            and turns each into a standalone, deterministic replay. That gives 27 programs that every engine must run to exactly the same
+            final memory, which I check against V8's by hashing linear memory after every run.
+        </p>
+        <p>
+            And the interpreter pattern is everywhere outside Wasm too. An animation rig is a graph of nodes evaluated every frame;
+            a shader graph, a Blueprint in Unreal, a spreadsheet's formulas, SQLite's query plans (its VDBE bytecode), regular expressions,
+            eBPF programs in the kernel, TrueType's font hinting programs and CPython are all, one way or another, a fixed set of
+            operations stitched together by data you only see at run time. If a trick works here, it probably works there.
+        </p>
+
+        <h2>How original is a program?</h2>
+        <p>
+            Before writing any interpreter, a question about the data: if I look at the code of one program, how much of it have I already seen
+            in the others? Take every function body, drop all the immediates (which local, which constant, which offset) so only the
+            sequence of opcodes is left, roughly its shape of dataflow, and count every window of <i>k</i> consecutive opcodes by how many
+            of the 27 programs contain it.
+        </p>
+        <div class="center">
+            <img src="img/data_driven_interpreting/windows.svg" width="100%" class="invertible"><br>
+            <i>13.1 million opcodes in 27 programs. Top: for each window length, how many distinct windows appear in exactly <i>n</i> programs.
+            Bottom: the share of distinct windows found in more than one program.</i>
+        </div>
+        <p>
+            Short windows are almost all shared: 78% of the distinct opcode pairs appear in at least two programs, and half of
+            the 4-grams do. That falls off fast: 20% at 8 opcodes, 6% at 16. Most long stretches of code are unique to their program, which is
+            what you'd hope for, since they are what makes the program <i>that</i> program.
+        </p>
+        <p>
+            But the curve doesn't go to zero. It flattens at about 3.6%, and the top of the picture has a few stubborn bands that run all the way out to
+            64 opcodes. The replays have their symbol names stripped, so I identified them by shape:
+        </p>
+        <ul>
+            <li>A 257-opcode function of loads, stores and byte loops, in <b>18 programs</b>: <code>memcpy</code>.</li>
+            <li>A 3,000-opcode function of masks, shifts and stores, its smaller sibling, and a few i64-heavy routines, in <b>10&ndash;12 programs</b>:
+                Emscripten's C runtime, which is <code>malloc</code>, <code>free</code> and the 128-bit <code>long double</code> helpers that <code>printf</code> drags in.</li>
+            <li>Windows over 1,000 opcodes long shared by up to 7 programs: the <b>raylib / raygui tools</b> (rfxgen, rguilayout, rguistyler, riconpacker,
+                rtexpacker, rtexviewer, guiicons), which are the same GUI library with a different app on top.</li>
+            <li>fib, multiplyInt and multiplyDouble, which are the same benchmark harness around a different loop, and a handful of functions that Wasm-R3's own
+                replay code adds to every program.</li>
+        </ul>
+        <p>
+            So: lots of short sequences everyone uses, and a few long ones that come from libraries everyone links. That is the
+            entire bet of this post. An interpreter that specializes for the sequences it has seen in <i>other</i> programs will do well on the
+            short, common stuff, and very well on code that leans on shared libraries.
+        </p>
+
+
+        <h2>How I measure</h2>
+        <p>
+            Everything below is measured, and the measuring is half the fun, so here's the setup once. The yardstick throughout is
+            Liftoff, V8's baseline compiler: the question is never "how fast is wint" but "what does being an interpreter add on top of
+            what a simple compiler produces from the same Wasm".
+        </p>
+        <ul>
+            <li><b>Held out.</b> Each of the eight programs I time runs with a library selected from the other 26 replays' profiles, never its own.
+                Every build runs all 27 replays and must end with V8's memory hash: 216 runs per build, all of them matching, or it doesn't count.</li>
+            <li><b>Time</b> is an interleaved A/B: the old and new builds alternate, program by program, best of 3, divided by Liftoff's time
+                (<code>node --liftoff-only</code>, compile plus run) measured the same way on the same day. Laptops drift by 8&ndash;17% between
+                days, so only ratios taken side by side mean anything. The current numbers were taken with macOS Low Power Mode on.
+                The "1.251 &rarr; 1.188" numbers below are this geomean, before and after a change.</li>
+            <li><b>Instructions and cycles</b> come from <code>proc_pid_rusage</code>, which needs no root, over the run phase only. wint's process
+                exits at its call to <code>CC_SHA256</code> (an interposed library), so hashing memory isn't counted, and a run that only loads is
+                subtracted. Liftoff's run is the difference between one and three runs of fresh instances of the same compiled module: Liftoff compiles
+                each function lazily on its first call, so all of that lands in the first run, and what's left is its steady state. That's harsher than
+                the timing ratios, which charge Liftoff its compile.
+                One gotcha cost me a whole profiling sweep: macOS strips <code>DYLD_INSERT_LIBRARIES</code> when it launches a protected binary, so a
+                <code>/bin/sh</code> wrapper around wint quietly hashed 128&nbsp;MB of rguistyler's memory into every "interpreter" measurement.</li>
+            <li><b>Where the cycles go</b> is Instruments' CPU Counters template, which splits each cycle into useful work, back-end stalls
+                (mostly waiting on loads), branch mispredicts, and front-end stalls (fetching instructions), for both wint and Liftoff. Subtracting
+                Liftoff's cycles in each category from wint's gives what the interpreter <i>adds</i>, category by category.</li>
+            <li><b>Dispatches</b> come from the counting build (Part 3), which counts every instruction it runs.</li>
+        </ul>
+        <p>
+            The M-series cores have a few properties that shape everything an interpreter does. Maynard Handley's
+            <a href="https://github.com/name99-org/AArch64-Explore">AArch64-Explore</a> volumes are the best map of them, and I re-measured the ones
+            that matter here with tiny loops (cycles per iteration, loop overhead removed):
+        </p>
+        <ul>
+            <li><b>A dependent load from L1 costs 3 cycles</b> (Vol. 2). Every operand an interpreter reads from memory is at least that; Liftoff
+                keeps most of them in registers.</li>
+            <li><b>A store followed by a load of the same address costs 1 cycle</b> when both use the same, unchanged base register plus an
+                immediate offset, and <b>6.7 cycles</b> when the offset is in a register. Vol. 1 explains why: Apple's cores do "memory renaming",
+                matching the load to the store's base register at rename and handing over the stored register directly, a zero-cycle load.
+                Anything else goes through the store queue, about 6 cycles. When Liftoff spills, it spills to <code>[fp, #imm]</code>, the cheap
+                kind. Every frame slot in wint is addressed by a byte offset from an operand word, a register, so <i>every value passed through a
+                slot pays the 6.7</i>. That one fact explains half of this post.</li>
+            <li><b>A round trip from an integer register to a float register and back costs 10 cycles.</b></li>
+            <li><b>Register moves are free</b>: the core handles <code>mov</code> at rename (Vol. 1's zero-cycle moves).</li>
+            <li><b>The instruction cache is 192&nbsp;KB</b> and each indirect branch has its own prediction (Vol. 4). Liftoff's code has almost
+                no indirect branches; an interpreter has one per dispatch. Ending every handler in its own <code>br</code> gets per-handler
+                prediction for free; hot handlers that don't fit in 192&nbsp;KB pay at fetch.</li>
+        </ul>
+        <p>
+            Here's what wint adds to Liftoff's run, held out, today. The last four columns split the extra cycles by where they go, in percent of
+            Liftoff's whole run, so they add up to the cycles ratio minus one; a negative number means wint spends fewer cycles there than Liftoff does:
+        </p>
+        <div class="tablewrap"><table class="data"><tr><th rowspan="2">program</th><th rowspan="2">Liftoff's cycles</th><th colspan="2">wint, &times; Liftoff's</th><th colspan="2">added per dispatch</th><th colspan="4">cycles added, in % of Liftoff's run</th></tr><tr><th>cycles</th><th>instr.</th><th>instr.</th><th>cycles</th><th>useful</th><th>back end</th><th>mispredict</th><th>front end</th></tr><tr><td>bullet</td><td>100&nbsp;M</td><td>2.17&times;</td><td>1.67&times;</td><td>+4.8</td><td>+1.6</td><td>+67%</td><td>+21%</td><td>+25%</td><td>+5%</td></tr><tr><td>commanderkeen</td><td>5,867&nbsp;M</td><td>0.53&times;</td><td>0.56&times;</td><td>-8.5</td><td>-2.8</td><td>-14%</td><td>+19%</td><td>-51%</td><td>0%</td></tr><tr><td>fib</td><td>14,043&nbsp;M</td><td>1.16&times;</td><td>1.10&times;</td><td>+0.9</td><td>+0.3</td><td>+21%</td><td>+3%</td><td>-21%</td><td>+13%</td></tr><tr><td>funky-kart</td><td>147&nbsp;M</td><td>2.27&times;</td><td>1.58&times;</td><td>+3.8</td><td>+1.7</td><td>+52%</td><td>+24%</td><td>+28%</td><td>+23%</td></tr><tr><td>mandelbrot</td><td>18,539&nbsp;M</td><td>1.07&times;</td><td>2.00&times;</td><td>+4.6</td><td>+0.2</td><td>+39%</td><td>-33%</td><td>0%</td><td>0%</td></tr><tr><td>pathfinding</td><td>2,238&nbsp;M</td><td>1.16&times;</td><td>0.84&times;</td><td>-2.5</td><td>+0.4</td><td>-1%</td><td>+20%</td><td>-4%</td><td>+1%</td></tr><tr><td>rguistyler</td><td>82&nbsp;M</td><td>1.47&times;</td><td>0.97&times;</td><td>-0.8</td><td>+1.7</td><td>+9%</td><td>+37%</td><td>-4%</td><td>+5%</td></tr><tr><td>sandspiel</td><td>960&nbsp;M</td><td>0.98&times;</td><td>1.14&times;</td><td>+1.3</td><td>0.0</td><td>+24%</td><td>+7%</td><td>-36%</td><td>+1%</td></tr></table></div>
+        <p>
+            Read the table by rows and it's three different interpreters. <b>Bullet and funky-kart</b> pay for everything: extra instructions
+            (+67% and +52% of a Liftoff run), waiting on slots, mispredicts and fetch. Their
+            profiles are flat, about 3,400 distinct handlers each, many in no training program's library, so they run closest to an unfused interpreter.
+            <b>Pathfinding and rguistyler</b> retire no more instructions than Liftoff and lose almost all of it in the back end
+            (+20% and +37%): values handed between handlers through slots, the 6.7-cycle
+            forward Liftoff avoids by keeping them in registers. <b>Fib, sandspiel, mandelbrot and commanderkeen</b> come out near or under Liftoff, and
+            not because wint's code is better: the core is busy waiting on something else in Liftoff's code too, and wint's overhead fills the wait.
+            Mandelbrot runs 2.00&times; Liftoff's instructions, +39% of a Liftoff run more in useful
+            cycles, and gets 33% back in the back end: Liftoff spends 75% of its
+            run waiting on floating-point latency, and wint's extra instructions retire in those gaps. Fib, sandspiel and commanderkeen spend
+            26%, 38% and 52% of Liftoff's run on
+            mispredicts, and wint mispredicts <i>less</i> (-21%, -36% and
+            -51%). I haven't pinned that down; the likely reason is that the predictors are history-based, and
+            wint's dispatch branches and replicated handlers give each Wasm branch more context than Liftoff's one branch per site. Commanderkeen also
+            retires 0.56&times; Liftoff's instructions, which I haven't explained either. Every optimization below goes after
+            one of the first two kinds of overhead.
+        </p>
+
+        <h2>Part 1: the boring parts</h2>
+        <p>
+            Every Wasm interpreter needs the same chores: read the binary, set up memory, handle traps, run a function. Here they are,
+            with the few places where wint is a little unusual. The file starts with what it is and how to call it:
+        </p>
+<!-- code wint.c 1-25 -->
+        <p>
+            Every Wasm value lives in a 64-bit <code>V</code>. Two clang attributes do most of the work of dispatch:
+            <code>musttail</code> guarantees a call in tail position compiles to a jump, and <code>preserve_none</code>
+            is a calling convention where the callee saves nothing and many registers carry arguments.
+            Together, a chain of handlers that tail-call each other keeps every argument in the same register forever:
+            no stack frames, no spills, no returns.
+        </p>
+<!-- code wint.c 26-32 -->
+        <p class="prof">
+            <b>On an M-series core</b>, a handler's last instruction is a <code>br</code> to the next handler. Each of those branches is a separate site
+            for the indirect branch predictor, so it learns, per handler, what usually comes next: <code>r_i32_add_sis</code> followed by
+            <code>r_i32_ne_rst</code>, say. That's the classic argument for threaded code over a <code>switch</code> loop with one shared branch.
+            It isn't free: Liftoff's code has no such branches at all, and wint's mispredicts cost bullet +25% and funky-kart
+            +28% of a Liftoff run beyond Liftoff's own, because their handlers have many successors.
+        </p>
+        <p>
+            Code is an array of 64-bit words <code>W</code>, and a call's continuation is a <code>Frame</code> on a return stack of its own.
+            Every handler has the same signature. The parameters in <code>REG_PARAMS</code> are generated (Part 2 explains them);
+            the rest are the program counter, the frame pointer, linear memory, the return stack, the current instruction's first operand word,
+            and the top of the return stack:
+        </p>
+<!-- code wint.c 33-61 -->
+        <p>
+            <code>NEXT</code> moves to the next instruction and <code>JUMP</code> to another; both end in a guaranteed tail call through the
+            handler pointer stored in the instruction. Note the last-but-two argument, <code>pc[1].u</code>: the next instruction's operand word
+            is loaded along with its handler, more on that later.
+        </p>
+<!-- code wint.c 93-119 -->
+        <p class="prof">
+            <b>The operand word rides with the handler.</b> This is the single biggest thing in the post. Originally a handler loaded its operand word
+            as its first act: <code>ldr x26, [x20, #8]</code>, a 3-cycle L1 load, then pulled a field out of it, then loaded the slot it named, another
+            3 cycles, then did its one add. Liftoff's add has its operands in registers already; wint's sat 6 cycles behind two loads. Its slot loads
+            couldn't start until that first load was back, and a <code>br</code> handler couldn't even
+            load its target. Passing <code>pc[1].u</code> as an argument lets clang fetch the next handler pointer and its operand word with one
+            <code>ldp x0, x26, [x20, #16]!</code>, before the branch. By the time the next handler starts, its operands are already in a register:
+            one 3-cycle load gone from the critical path of every single dispatch.
+            Held out: 1.251 &rarr; 1.188, fib 10.8% faster, sandspiel 9.7%, pathfinding 6.5%, commanderkeen 3.6%, every program faster.
+            Fib and sandspiel gain most because they're the programs that run at 5+ instructions a cycle: their time <i>is</i> that chain.
+        </p>
+        <p>
+            Module state is a pile of globals. One interpreter, one module, no apologies:
+        </p>
+<!-- code wint.c 120-151 -->
+        <p>
+            <b>Traps without checks.</b> A trap has to unwind out of a chain of tail calls that has no frames to unwind through, so wint uses signals.
+            An explicit trap (division by zero, <code>unreachable</code>) is a single <code>brk</code> instruction, which the
+            <code>SIGTRAP</code> handler turns into a <code>siglongjmp</code>. Everything else is a page fault: linear memory, the stacks and the
+            function table all end in unmapped guard regions, and the <code>SIGSEGV</code> handler works out which trap you hit from the address.
+        </p>
+<!-- code wint.c 152-189 -->
+        <p class="prof">
+            <b>Why signals:</b> a bounds check is a compare and a branch on every memory access and every <code>call_indirect</code>. Liftoff on
+            64-bit hosts uses guard regions too, so checks would be pure overhead over it. Never-taken branches are
+            cheap on these cores, but they still take decode and issue slots and grow every handler. A guard page costs nothing until it's touched.
+            The function table switched to a guard region, together with zeroing callees' locals 32 bytes per store (below), in one change: 2.09 &rarr; 2.00,
+            commanderkeen 21% faster (it zeroed 1.5 billion slots; one of its hot functions has 158 locals).
+        </p>
+        <p>
+            Reading the binary is LEB128 all the way down:
+        </p>
+<!-- code wint.c 190-215 -->
+        <p>
+            Value helpers. The f32 pair is the one interesting bit: an f32 slot is read straight into a float register (<code>ldr s</code>)
+            and written as the whole float register (<code>str d</code>), so a float never takes a detour through an integer register.
+        </p>
+<!-- code wint.c 216-255 -->
+        <p class="prof">
+            <b>f32 through float registers.</b> Slots hold 64-bit integers, so an f32 read used to be <code>ldr w</code> plus <code>fmov s0, w8</code>,
+            and a write the reverse. Each crossing between the integer and float register files is on the value's dependency chain, and a round trip
+            costs 10 cycles here; Liftoff keeps floats in float registers and never crosses. Now an f32 slot is read with <code>ldr s</code> straight
+            into a float register and written with <code>str d</code>
+            (the upper half of an f32 slot is never read, and a 64-bit store still forwards to a later 64-bit copy).
+            1.392 &rarr; 1.365; bullet, which is mostly f32 physics, 7.9% faster; funky-kart 3.8%. The first version left loop handlers storing f32 locals
+            the old way and missed one: funky-kart under bullet's library stopped matching V8, and the 216-run check caught it.
+        </p>
+        <p>
+            Wasm's integer and float semantics, which C doesn't quite share: rotates, division that traps, NaN-aware min/max, and
+            float-to-int conversions that trap when out of range.
+        </p>
+<!-- code wint.c 256-371 -->
+        <p>
+            <b>Memory without bounds checks.</b> Linear memory is an 8&nbsp;GiB reservation, opened 64&nbsp;KiB page by page as the program grows it.
+            A Wasm address is a 32-bit index plus a 32-bit offset, so no access can land past 8&nbsp;GiB&nbsp;+&nbsp;64&nbsp;KiB, and an access
+            needs no comparison at all. The order of the additions in <code>ADDR</code> is deliberate: <code>mem + off</code> depends only on the
+            operand word, which arrives with the handler, so it's ready before the index comes back from its slot.
+        </p>
+<!-- code wint.c 372-387 -->
+        <p class="prof">
+            <b>Base plus offset first.</b> <code>ADDR</code> used to compute <code>mem + address + offset</code> left to right, so after the address came
+            back from its slot (3 cycles), an add still sat between it and the access. Liftoff folds the offset into the access. Written as
+            <code>(mem + offset) + address</code>, the first add
+            depends only on the operand word, which arrived with the handler, so it's done early, and the access takes the address as its index
+            register (<code>ldr w24, [x8, w27, uxtw]</code>). 1.192 &rarr; 1.180: pathfinding 2.2% faster, funky-kart 1.4%, bullet, sandspiel and
+            rguistyler about 1%.
+        </p>
+        <p>
+            Six handlers are written by hand, the rare and bulky ones. Every other handler comes from a generator, included right after them:
+        </p>
+<!-- code wint.c 388-440 -->
+        <p>
+            Loading. Constant expressions initialize globals and segments:
+        </p>
+<!-- code wint.c 441-485 -->
+        <p>
+            Every 64-bit reservation goes through one helper, then <code>load()</code> walks the sections. Types get a canonical id
+            (the first identical type), so <code>call_indirect</code> can check a signature by comparing one integer.
+        </p>
+<!-- code wint.c 2023-2076 -->
+        <p>
+            Imports, functions, the table, memory, globals and element segments. No imports allowed: every replay is self-contained.
+        </p>
+<!-- code wint.c 2077-2135 -->
+        <p>
+            Function bodies are only located here, not decoded: each gets its locals' kinds (integer, f32, f64) for later.
+            Active data segments are copied into memory on the spot.
+        </p>
+<!-- code wint.c 2136-2188 -->
+        <p>
+            Finding the entry point and running it. A run starts at a three-word trampoline that calls the function and halts when it returns;
+            a trap lands back in the <code>sigsetjmp</code>.
+        </p>
+<!-- code wint.c 2263-2311 -->
+        <p>
+            And <code>main</code>: map the stacks with their guards, load, build the function table (another guarded reservation, so an index
+            past the end faults instead of being checked), run, and print the run time and a hash of memory, which is how every run is
+            checked against V8. The counting build (Part 3) can also stop right after loading and dump every function's register code
+            (<code>WINT_STATIC</code>); the last figure in this post comes from that.
+        </p>
+<!-- code wint.c 2312-2414 -->
+        <p class="prof">
+            A small detail in <code>run</code>: the trampoline enters through <code>h_call</code> like any other call, so the first function's locals
+            are zeroed the same way and its return lands on <code>h_halt</code>, which simply returns out of the whole chain of tail calls.
+        </p>
+        <div class="digression">
+            <h2>What part 1 was worth</h2>
+            <p>
+                All numbers in this post are held out (each program run with a library built from the other 26), as a geometric mean of
+                run time over Liftoff's, each change an interleaved A/B against the build just before it.
+            </p>
+            <ul>
+                <li><b>Guard regions instead of checks</b>, together with zeroing a callee's locals 32 bytes at a time:
+                    2.09 &rarr; 2.00. Commanderkeen got 21% faster; one of its hot functions has 158 locals to zero.</li>
+                <li><b>f32 through float registers</b>: 1.392 &rarr; 1.365. Bullet, which is mostly f32 physics, got 7.9% faster.</li>
+                <li><b>Base plus offset first</b> in <code>ADDR</code>: 1.192 &rarr; 1.180, pathfinding 2.2% faster. One addition moved off the critical path.</li>
+            </ul>
+        </div>
+
+        <h2>Part 2: register form</h2>
+        <p>
+            Wasm is a stack machine. <code>local.get 3; local.get 0; i32.mul; local.set 0</code> pushes two values, multiplies, and pops the result
+            into a local: four instructions, four dispatches, and every value goes through the stack. My first engine interpreted that bytecode
+            more or less in place, and it ran at 2.04&times; Liftoff even with superinstructions. Replacing it with a translator to <i>register form</i> got that to 1.81&times;.
+        </p>
+        <p>
+            In register form, each instruction names where its operands are. The four instructions above become one:
+            <code>r_i32_mul_sss</code> with destination local 0 and sources locals 3 and 0. A frame is an array of slots, locals first,
+            then one slot per stack height. Here's a loop from the multiplyInt replay, 13 Wasm instructions:
+        </p>
+<pre><code class="language-plaintext">loop
+  local.get 3  local.get 0  i32.mul  local.set 0          ;; acc = k * acc
+  local.get 1  i32.const 1  i32.add  local.tee 1          ;; i++
+  local.get 2  i32.ne  br_if 0                           ;; while i != n
+end</code></pre>
+        <p>
+            ...and the three register instructions it becomes:
+        </p>
+<pre><code class="language-plaintext">r_i32_mul_sss   dst=l0  a=l3  b=l0          (three slot operands)
+r_i32_add_sis   dst=l1  a=l1  imm=1         (slot, immediate, slot; the result also stays in r)
+r_i32_ne_rst    a=r  b=l2  -> loop start    (the accumulator, a slot, branch if true)</code></pre>
+        <p>
+            The suffix letters are the operand sources and the destination: <code>s</code> a slot, <code>i</code> an immediate, <code>r</code> the
+            accumulator register, <code>t</code>/<code>f</code> branch if true/false. There are a few more; they're coming.
+        </p>
+
+        <p>
+            <b>Operand words.</b> An instruction is a handler word, then one operand word of four 16-bit fields (F0 is the destination),
+            or two fields and a packed 32-bit immediate in the high half. Then maybe an immediate word and branch targets.
+            Handlers read the operand word as two 32-bit halves (one <code>ldp</code>), so a field alone in its half is usable as an
+            index with no masking:
+        </p>
+<!-- code wint.c 62-80 -->
+        <p>
+            The generator knows exactly which fields each handler reads, so it gives each handler a <i>lane layout</i> that puts each field it reads alone in a
+            32-bit half when it can. Once the code is final, the loader shuffles every operand word into its handler's layout. And since a
+            slot is 8 bytes, the loader also multiplies every slot field by 8 up front, so a handler adds the field straight to the frame pointer:
+        </p>
+<!-- code wint.c 1870-1907 -->
+        <p class="prof">
+            <b>Byte offsets.</b> The translator writes slot <i>numbers</i>, and handlers used to address <code>fp + 8 * n</code>. AArch64 can fold a scale
+            into a load, but only by the access size: <code>ldr w9, [x21, x9, lsl #2]</code> scales by 4, never 8. So every 32-bit slot read (i32, f32)
+            needed its own <code>lsl</code> first, which turned out to be 9% of bullet's instructions, instructions Liftoff never runs. Pre-scaling at
+            load time removed them: 1.364 &rarr; 1.355, bullet 3.6% faster. It limits frames to 8,191 slots; the biggest frame in the 27 replays has 4,155.
+        </p>
+        <p class="prof">
+            <b>Lanes.</b> Decoding fields was a third of the handlers' instructions: a 64-bit load, then a shift and a mask per 16-bit field. With each
+            handler's fields moved into 32-bit halves of their own, a lone field in the low half is an index as it is (<code>uxtw</code> in the load
+            itself), and a packed immediate in the high half needs nothing. <code>h_mov</code> went from 7 instructions to 5.
+            1.259 &rarr; 1.251, funky-kart 1.8% faster. The opposite idea, one <code>ldrh</code> per field, cut retired instructions by 6&ndash;16% and made
+            every program slower, up to 14.9%: loads are the scarce resource, and shifts on otherwise idle ALUs are free.
+        </p>
+        <p>
+            Here's what that buys. This is a complete handler, slot plus immediate into a slot, its result also left in the accumulator:
+        </p>
+<pre><code class="language-plaintext">_r_i32_add_sis:              ; x20 = pc, x21 = fp, x26 = w0, x24 = r, x25 = rb
+  mov   x25, x24             ; rb = r                 (the result before last)
+  lsr   x8, x26, #32         ; the packed immediate
+  lsr   w9, w26, #16         ; the source field, a byte offset
+  ldr   w9, [x21, x9]        ; the slot
+  add   w24, w9, w8          ; r = slot + imm         (the accumulator)
+  and   x8, x26, #0xffff     ; the destination field
+  str   x24, [x21, x8]       ; to the slot; r still holds it
+  ldp   x0, x26, [x20, #0x10]!   ; the next handler AND its operand word, pc += 2
+  br    x0</code></pre>
+        <p>
+            Nine instructions, one of them the dispatch. That <code>ldp</code> is the best single trick in this post: the next operand word
+            arrives with the next handler pointer, so the next handler starts with its operands already in a register instead of waiting for a load.
+        </p>
+
+        <p>
+            <b>One table of opcodes.</b> Every straight-line opcode is written exactly once, as C over <code>$0</code>, <code>$1</code> (inputs),
+            <code>$r</code> (the result) and <code>#0</code> (an immediate):
+        </p>
+<!-- code ops.py 1-25 -->
+        <p>
+            Loads and stores. f32 and f64 ones go through float registers, since that's where the value usually is or goes:
+        </p>
+<!-- code ops.py 26-76 -->
+        <p class="prof">
+            f32 and f64 loads put their value straight into a float register, and stores take it from one, for the same 10-cycle reason as the f32 slots
+            in Part 1: a float loaded from memory is almost always used as a float next.
+        </p>
+        <p>
+            Comparisons:
+        </p>
+<!-- code ops.py 77-121 -->
+        <p>
+            Integer arithmetic; the trapping ones call the helpers from Part 1:
+        </p>
+<!-- code ops.py 122-201 -->
+        <p>
+            Floats and conversions, and the substitution that turns a body into C:
+        </p>
+<!-- code ops.py 202-278 -->
+
+        <p>
+            <b>The generator.</b> <code>gen_rir.py</code> turns that table into handlers: every opcode in every combination of operand sources
+            and destinations, about 4,850 of them. It starts with some opcode sets, including which comparisons can swap their operands:
+        </p>
+<!-- code gen_rir.py 1-55 -->
+        <p>
+            Then the registers. Every handler takes and passes on a fixed set of registers, and what they hold is the topic of the next few pages.
+            Each value kind (integer, f32, f64) gets the same five <i>treatments</i>, each switchable, so I could measure what each is worth:
+        </p>
+<!-- code gen_rir.py 56-114 -->
+        <p class="prof">
+            Why all these registers? Because of the 6.7-cycle slot. Liftoff's register allocator keeps a value in a register from the instruction that
+            makes it to the one that uses it; wint's default is a slot. Every register treatment below takes a value that would have gone through a slot
+            and keeps it where it is. Each kind's registers are <i>passed</i> to every handler, which costs nothing (<code>preserve_none</code> keeps them
+            put), and the before-last move, <code>mov x25, x24</code>, is a zero-cycle move handled at rename.
+        </p>
+        <p>
+            Handlers are built from <i>fragments</i>: C code with markers for every slot access, operand word and jump. A marker says
+            <i>what</i> is accessed; how it's bound gets decided later, by whoever renders it. That's what lets the same fragment be a
+            standalone handler, the third piece of a superinstruction, or the body of a loop (Part 3).
+        </p>
+<!-- code gen_rir.py 115-185 -->
+        <p>
+            Each opcode's input and output types, and how a value reaches or leaves each register:
+        </p>
+<!-- code gen_rir.py 186-244 -->
+        <p>
+            <code>emit</code> makes one fragment: one opcode with given sources and destination. A 32-bit immediate is packed into the
+            operand word when there's room; a compare can branch instead of producing a boolean; a destination can be a pinned register.
+            Here are two fragments it produces, to see the markers in the wild:
+        </p>
+<pre><code class="language-plaintext">r_i32_add_sis : { ⟦D w 1⟧ V v_ = (uint32_t)((uint32_t)(⟦R w 1⟧) + (uint32_t)(⟦HI⟧)); ⟦W w 0|v_⟧ rb = r; r = v_; }
+r_i32_ne_rst  : { ⟦D w 5⟧ V v_ = (uint32_t)(r) != (uint32_t)(⟦R w 2⟧); if (v_) ⟦J 6⟧ }</code></pre>
+<!-- code gen_rir.py 245-328 -->
+        <p class="prof">
+            <b>Packed immediates</b> are <code>packs()</code> above. An immediate used to be a word of its own after the operand word: a second load per
+            instruction, and a word more of code. Liftoff encodes immediates in the instruction itself. With i32 and f32 immediates in the operand word's
+            high half, the one load that brings the fields brings it.
+            1.499 &rarr; 1.478: pathfinding 4.5% faster, fib 4.1%, rguistyler 3.2%. Fib's instruction count didn't change at all; its operand simply arrives
+            sooner. (On the unfused build it was neutral: there, fib's immediate now waits for a shift after the shared load instead of arriving by its own
+            load in parallel. Superinstructions hide the shift.)
+        </p>
+        <p>
+            <code>build_base</code> decides which combinations exist. Not every pair of sources is generated: the binary would explode, and the
+            translator falls back to slots when a combination is missing.
+        </p>
+<!-- code gen_rir.py 329-389 -->
+        <p>
+            Pseudo-opcodes for globals and one-value returns, moves, constants, moves into pinned registers, frame zeroing, memory size and grow, branches:
+        </p>
+<!-- code gen_rir.py 390-476 -->
+        <p>
+            And calls. A callee's frame <i>is</i> its caller's argument slots, so a call copies nothing: it pushes the old return-stack top,
+            makes its own continuation the new top, moves the frame pointer, and zeroes 8 of the callee's locals with straight-line stores.
+            The return-stack top lives in registers (<code>lpc</code>, <code>lfp</code>), so a return jumps to an address that's been in a register
+            since the call:
+        </p>
+<!-- code gen_rir.py 477-535 -->
+        <p class="prof">
+            <b>The return stack's top in registers.</b> A call used to push <code>{pc, fp}</code> with a post-incremented store, and a return popped them a
+            few cycles later. A post-incremented base doesn't get memory renaming, so the return's load of <code>fp</code> took the slow store-queue path,
+            and <i>every</i> slot access after the return waited on <code>fp</code>. Liftoff's frame pointer is restored from the machine stack with a
+            <code>ret</code> the return-address stack predicts, and nothing reads a slot through a just-reloaded base. Now wint's top entry lives in
+            <code>lpc</code>, <code>lfp</code>: the same one store
+            and one load per call, but the load is of an older entry that nothing waits on until the next return. 1.185 &rarr; 1.159: pathfinding 7.1% faster,
+            fib 3.2%, rguistyler 2.0%. Pushing further didn't pay: return-stack entries that also carried the continuation's handler and first operand word
+            made fib 6.5% slower (two more loads and stores per call, and a 32-byte entry).
+        </p>
+        <p class="prof">
+            <b>Zeroing in the call.</b> <code>h_call</code> zeroes 8 of the callee's locals with straight-line 8-byte stores and no branch, and
+            <code>h_zero</code> does larger ranges 32 bytes per store. Before, a callee's entry zeroed its locals in a loop. The pre-pass (below) later made
+            most calls zero nothing at all.
+        </p>
+        <p>
+            Lane layouts, as promised:
+        </p>
+<!-- code gen_rir.py 536-636 -->
+        <p>
+            And the renderer. It replaces slot reads first, in order, then everything else, innermost first. The caller passes functions that say
+            what a slot read, a slot write, an operand word and a jump mean. For a plain handler, a slot is a slot in the frame:
+        </p>
+<!-- code gen_rir.py 637-716 -->
+        <p>
+            <code>main</code> renders every base handler, gives each an id, and writes the table the loader looks ids up in: the handler, the id
+            keys call it by, its length, its slot fields, its flags and its lane layout.
+        </p>
+<!-- code gen_rir.py 824-831 -->
+<!-- code gen_rir.py 876-909 -->
+        <p>
+            Then the translator's tables: for each opcode and each pair of sources, the handler for each destination; plus kinds, packing,
+            commutativity, immediates and the move handlers:
+        </p>
+<!-- code gen_rir.py 937-1003 -->
+        <p>
+            And finally <code>wint_regs.h</code>, which is where <code>REG_PARAMS</code> came from:
+        </p>
+<!-- code gen_rir.py 1004-1035 -->
+<p class="prof"><b>Profiled now, against Liftoff:</b> with the result-before-last register turned off, wint's run goes from 1.23&times; to 1.34&times; Liftoff's cycles (geomean of the eight); most of all rguistyler 1.47&times; &rarr; 2.29&times;, bullet 2.17&times; &rarr; 2.38&times;, funky-kart 2.27&times; &rarr; 2.33&times;.
+            Rguistyler's back-end stalls beyond Liftoff's go from +37% to +49% of a Liftoff run: its hot function
+            re-reads the same pointers from memory in every statement; with only one accumulator, each first result went out to its
+            slot and came back 6.7 cycles later. This one went in for f32 first (1.359 &rarr; 1.343, bullet 5.0%), then for every kind (1.285 &rarr; 1.278).</p>
+
+        <p>
+            <b>The translator.</b> Back to <code>wint.c</code>. Translation is one forward pass per function, writing straight into the code array:
+        </p>
+<!-- code wint.c 486-518 -->
+        <p>
+            The core idea: the translator's stack doesn't hold values, it holds <i>where a value is</i>. An entry is a value in its home slot,
+            a local's slot (a <code>local.get</code> that was never copied), or a constant. <code>local.get</code> and constants emit nothing; they
+            just push a reference that the next operation reads directly. Copy propagation, at load time, for free.
+            The translator also remembers the last instruction it emitted, so it can rewrite it when the next Wasm instruction shows something better.
+        </p>
+<!-- code wint.c 519-549 -->
+        <p>
+            <b>The registers.</b> Passing every value through a slot is the main cost left in a register-form interpreter: one handler stores,
+            the next loads. On this machine a store forwarded to a load costs about one cycle when both use the same base register and an
+            immediate offset, and about 6.7 cycles otherwise, and wint's slot offsets always come from operand words. So wint keeps the
+            values most likely to be read next in registers that every handler passes along:
+        </p>
+        <ul>
+            <li><b>The accumulator</b> (<code>r</code>, <code>fs</code>, <code>fd</code> per kind) holds the last result.</li>
+            <li><b>The result before last</b> (<code>rb</code>, <code>fsb</code>, <code>fdb</code>): every result first moves the accumulator here, so
+                <code>a*b + c*d</code> finds both products in registers.</li>
+            <li><b>The mirror</b> isn't a register but bookkeeping: the translator tracks which slot each register holds, and any later read of that
+                slot, until it's overwritten or control flow merges, reads the register instead.</li>
+            <li><b>Pins</b>: two f64 locals per function that live in registers for the whole function.</li>
+        </ul>
+        <p>
+            Each can be switched off per kind at run time, for measuring:
+        </p>
+<!-- code wint.c 550-593 -->
+<p class="prof"><b>Profiled now, against Liftoff:</b> with the mirror turned off, wint's run goes from 1.23&times; to 1.53&times; Liftoff's cycles (geomean of the eight); most of all rguistyler 1.47&times; &rarr; 2.50&times;, bullet 2.17&times; &rarr; 2.78&times;, mandelbrot 1.07&times; &rarr; 1.51&times;. Mandelbrot's back-end stalls beyond Liftoff's go from
+            -33% to +9% of a Liftoff run: its f64 values, handed from one handler to the next through slots, pay the
+            6.7-cycle forward every time, where Liftoff hands them over in a register. When the mirror first went in (1.62 &rarr; 1.46), mandelbrot's
+            unfused build went from 11.2&nbsp;s to 8.9&nbsp;s.</p>
+        <p>
+            <code>ins</code> appends an instruction; writing a slot forgets any register that mirrored it:
+        </p>
+<!-- code wint.c 594-628 -->
+        <p>
+            Pinned locals. Their slots are always kept current (a pinned write also stores the slot), so code that knows nothing about pins, like a call,
+            stays correct; after a call one <code>h_pinld</code> reloads both registers.
+        </p>
+<!-- code wint.c 629-656 -->
+<p class="prof"><b>Profiled now, against Liftoff:</b> with f64 pins turned off, wint's run goes from 1.23&times; to 1.27&times; Liftoff's cycles (geomean of the eight); most of all mandelbrot 1.07&times; &rarr; 1.27&times;, pathfinding 1.16&times; &rarr; 1.19&times;, commanderkeen 0.53&times; &rarr; 0.54&times;. Mandelbrot's back-end stalls beyond Liftoff's go from
+            -33% to -13%: its loop-carried <code>x</code> and <code>y</code> are exactly the two pinned locals, and Liftoff keeps
+            them in registers across the loop too. When pins went in, mandelbrot went from 1.28&times; Liftoff to 1.08&times;.</p>
+        <p class="prof">
+            Why only f64? Pinning integer and f32 locals too made the geomean 4.3% <i>worse</i> (sandspiel 18%): those locals are written all through hot code,
+            and a write to a pinned register has to end a superinstruction window, because a fused handler wouldn't update the register. A variant that wrote
+            the slot and synced the register with a separate fusible instruction was worse still (1.475 &rarr; 1.566). On the unfused build integer pins make
+            pathfinding 7% faster: the loss is all in fusion. And a second integer accumulator, estimated first, would have served 0&ndash;8% of integer
+            slot reads: most reads are of locals written further back.
+        </p>
+        <p>
+            Moves come from the accumulator when it holds the source. And here's the second rewrite trick: <code>local.set x</code> right after an
+            operation doesn't emit a move, it changes that operation's destination to <code>x</code>.
+        </p>
+<!-- code wint.c 657-691 -->
+        <p>
+            The abstract stack. <code>materialize</code> is the only place a stack entry turns into a real copy, for when a local is about to be
+            overwritten or control flow is about to merge:
+        </p>
+<!-- code wint.c 692-719 -->
+        <p>
+            Structured control flow, with a control stack. Forward branches record where their target word is and get patched when the label
+            shows up; a loop's label is its start. A branch carrying values moves them to the target's home slots first.
+        </p>
+<!-- code wint.c 720-818 -->
+        <p>
+            Picking each operand's source. There are six: a slot, an immediate, the accumulator (because it was the last result, or mirrors the slot),
+            the result before last, and the two pins:
+        </p>
+<!-- code wint.c 819-838 -->
+        <p>
+            <code>emit_op</code> is where it comes together: pick the sources, look up the handler, fall back one operand at a time to slots if that
+            combination wasn't generated, flip the previous instruction to accumulator-only if this one consumes its result, pack the immediate,
+            and update the mirrors.
+        </p>
+<!-- code wint.c 839-892 -->
+        <p>
+            The third rewrite: a compare followed by <code>br_if</code> or <code>if</code> becomes one compare-and-branch, with no boolean ever stored.
+        </p>
+<!-- code wint.c 893-937 -->
+        <p class="prof">
+            A compare-and-branch is one handler: the comparison's result never exists as a boolean in a slot, and the branch is a conditional branch in
+            the handler, predicted per handler. Making <code>br_if</code> on an
+            <code>eqz</code> and <code>select</code> also read their condition from a mirrored
+            accumulator was measured and dropped (1.181 &rarr; 1.178, funky-kart 2.1% faster but pathfinding 2.0% slower).
+        </p>
+        <p>
+            Block entries, block types, call results in the accumulator, call arguments:
+        </p>
+<!-- code wint.c 938-983 -->
+<p class="prof"><b>Profiled now, against Liftoff:</b> with call results in the accumulator turned off, wint's run goes from 1.23&times; to 1.24&times; Liftoff's cycles (geomean of the eight); most of all pathfinding 1.16&times; &rarr; 1.20&times;, fib 1.16&times; &rarr; 1.19&times;.
+            Fib is almost all calls, and its next instruction after a call reads the result; Liftoff returns it in <code>w0</code>, and without this
+            wint waits on the store of the return value to the frame and the forward back.</p>
+        <p>
+            Skipping immediates, for dead code and the pre-pass:
+        </p>
+<!-- code wint.c 984-1052 -->
+
+        <p>
+            <b>A pre-pass.</b> Before translating a function, one walk over its bytecode answers three questions. The comment says it best:
+        </p>
+<!-- code wint.c 1053-1075 -->
+        <p>
+            The second question deserves a word. Wasm promises locals start at zero, so a naive interpreter zeroes them all on every call.
+            But most functions write a local before they read it. The walk carries a set of locals that are definitely written along the
+            structured control flow, intersecting at merges, and only locals some read can see unwritten get zeroed. This one is a dataflow
+            analysis in 60 lines, and it's worth more than almost anything else in Part 2.
+        </p>
+<!-- code wint.c 1076-1271 -->
+        <p class="prof">
+            <b>Zeroing only what a read can see:</b> 1.163 &rarr; 1.108, the largest single gain in a long while. Before this, every local that wasn't
+            block-local was zeroed on every call. Now fib's recursive call needs no stores at
+            all (<code>h_calln</code>) and commanderkeen's hot callees far
+            fewer: commanderkeen 19.0% faster, pathfinding 6.1%, fib 5.0%, bullet 3.0%, mandelbrot unchanged.
+        </p>
+        <p>
+            Block-local locals become aliases: <code>local.set x</code> of a block-local <code>x</code> to another local or a constant emits nothing,
+            and a real copy is only made if the source gets overwritten while <code>x</code> is still going to be read. Each local's references,
+            in code order, answer that:
+        </p>
+<!-- code wint.c 1272-1308 -->
+        <p>
+            <b>Translating a function.</b> Set up, zero what the entry must, load the pins, and handle unreachable code (where only the block
+            structure matters):
+        </p>
+<!-- code wint.c 1309-1365 -->
+        <p>
+            Control flow. The <code>if</code> case has one subtle bit: when entering the block needs copies and the condition is a compare that
+            will fuse with the branch, the copies go <i>before</i> the compare.
+        </p>
+<!-- code wint.c 1366-1512 -->
+        <p>
+            Calls. The callee's frame starts at the first argument's home slot; a callee with nothing to zero gets the cheaper <code>h_calln</code>.
+        </p>
+<!-- code wint.c 1513-1566 -->
+        <p>
+            Locals, where most of the cleverness lives: <code>local.get</code> pushes a reference, and <code>local.set</code> tries, in order, to
+            make the copy disappear (<code>x = x</code>), alias it, compute <code>x</code> directly, or retarget the last instruction, before
+            giving up and moving.
+        </p>
+<!-- code wint.c 1567-1620 -->
+        <p>
+            Globals, memory size and grow, constants (which emit nothing) and bulk memory:
+        </p>
+<!-- code wint.c 1621-1693 -->
+        <p>
+            Everything else comes from the generated tables: binary operations (constants moved to the second operand when the operation allows it),
+            unary ones, loads and stores (a constant address folds into the offset):
+        </p>
+<!-- code wint.c 1694-1748 -->
+        <p>
+            For the multiplyInt loop, the whole of Part 2 makes three handlers out of thirteen Wasm instructions, every value read where it already is.
+        </p>
+        <div class="digression">
+            <h2>What part 2 was worth</h2>
+            <ul>
+                <li><b>Register form itself</b>: 2.04 &rarr; 1.81 against the in-place engine. Without any superinstructions it runs at 2.52&times;:
+                    the register form alone doesn't win, but its superinstructions transfer far better between programs (Part 3).</li>
+                <li><b>Mirroring results in the accumulators</b>: 1.62 &rarr; 1.46. Mandelbrot got 23% faster: it was latency-bound on f64 values crossing slots.
+                    Turning the mirror off later cost 23% overall, the most of any feature.</li>
+                <li><b>f64 pins</b>: 1.57 &rarr; 1.52 over two steps; mandelbrot went from 1.28&times; Liftoff to 1.08&times;. Integer and f32 pins measured slower (Part 3 says why).</li>
+                <li><b>A call's result in the accumulator</b>: 1.522 &rarr; 1.513, fib 3% faster (fib is mostly calls).</li>
+                <li><b>Packed immediates</b>: 1.499 &rarr; 1.478. Pathfinding 4.5%, fib 4.1%: fib's instruction count didn't change at all, its operands just arrived sooner.</li>
+                <li><b>Slot fields as byte offsets</b>: 1.364 &rarr; 1.355. Those shifts were 9% of bullet's instructions; it got 3.6% faster.</li>
+                <li><b>The result before last</b>: 1.359 &rarr; 1.343 for f32, then 1.285 &rarr; 1.278 for every kind (sandspiel 3.2%).</li>
+                <li><b>Operand lanes</b>: 1.259 &rarr; 1.251.</li>
+                <li><b>The operand word loaded with the handler</b>: 1.251 &rarr; 1.188, the biggest single step. Fib 10.8% and sandspiel 9.7% faster.
+                    Lanes removed more instructions for an eighth of the gain: what the handlers wait on is the chain of loads from the code to the slots, not instruction count.</li>
+                <li><b>The return stack's top in registers</b>: 1.185 &rarr; 1.159, pathfinding 7.1% faster. A return used to load the caller's frame pointer a few
+                    cycles after the call stored it, and every slot access after the return waited.</li>
+                <li><b>Zeroing only what a read can see</b>: 1.163 &rarr; 1.108. Commanderkeen 19% faster. Fib's recursive call now zeroes nothing.</li>
+            </ul>
+        </div>
+
+        <h2>Part 3: data driven</h2>
+        <p>
+            Every dispatch costs an indirect branch, a pair of loads, and a pipeline that can't see past it. The classic fix is a
+            <i>superinstruction</i>: one handler doing several instructions' work. The question is which sequences deserve one, and that's where the
+            figure from the start comes back. Short sequences are shared across programs, a few long ones come from shared libraries.
+            So: profile a bunch of programs, pick the sequences that would have saved the most dispatches, compile them in, and match them at load time.
+        </p>
+        <p>
+            The rule that keeps this honest: a program never gets a library built from its own profile. Each of the eight measured programs runs with a
+            library selected from the other 26 replays only. That's the number all the results use.
+        </p>
+
+        <p>
+            <b>Profiling.</b> A counting build of the same source (<code>-DCOUNT</code>) bumps a counter per instruction on every dispatch:
+        </p>
+<!-- code wint.c 81-92 -->
+        <p class="prof">
+            The counting build is the same source with this one macro switched on, so its profile describes exactly the code the real build runs.
+            The counter is an add to memory per dispatch; it slows the run a lot but changes nothing about which instructions run, which is all a
+            profile needs.
+        </p>
+        <p>
+            A couple of debugging aids, a dump of the hottest functions and a name for each instruction's handler:
+        </p>
+<!-- code wint.c 2220-2262 -->
+        <p>
+            After the run, the counting build writes the profile: the total dispatches, every executed run of instructions as
+            <code>handler:fields@count</code> (with <code>^</code> on branch targets), and every executed single-block loop with its slot classes.
+            The multiplyInt loop from before looks like this:
+        </p>
+<pre><code class="language-plaintext">^r_i32_mul_sss:0.24.0@2952790016 r_i32_add_sis:8.8@2952790016 r_i32_ne_rst:16@2952790016 h_br@11
+L 8858370048 13.4 r_i32_mul_sss r_i32_add_sis r_i32_ne_rst # 0.1.0.2.2.3</code></pre>
+<!-- code wint.c 2415-2532 -->
+        <p class="prof">
+            What profiling says, before any library: unfused, the eight programs dispatch between 0.18 and 13.7
+            billion times. Held out, the library leaves 12% of rguistyler's dispatches, 34% of
+            pathfinding's, 44&ndash;54% of bullet's, commanderkeen's, funky-kart's and sandspiel's,
+            61% of fib's and 87% of mandelbrot's. Against Liftoff, fusion is most of the story: unfused,
+            wint's run is 2.37&times; Liftoff's cycles instead of 1.23&times; (geomean): pathfinding
+            3.13&times; instead of 1.16&times;, fib 2.31&times; instead of
+            1.16&times;, and mandelbrot barely moves (1.09&times;), because it's bound by floating-point latency,
+            not dispatch. Unfused, mispredicts become the biggest thing wint adds: +88% of a Liftoff run for
+            fib instead of -21%, +156% for pathfinding instead of
+            -4%. A superinstruction removes the branches the predictor finds hardest, the ones between handlers,
+            which Liftoff's straight-line code never had.
+        </p>
+
+        <p>
+            <b>Choosing a library.</b> This part is a Python script and I'll keep it short. A window of up to 8 instructions starting at <code>i</code>
+            saves one dispatch for each later instruction <code>j</code>, but only as often as all of <code>i..j</code> ran, so at most
+            <code>min(count[i..j])</code>. Summed over programs, each normalized to its total, that's an upper bound per sequence:
+        </p>
+<!-- code library.py 69-81 -->
+        <p class="prof">
+            The estimate has to match what the loader will actually do, or the ranking optimizes the wrong thing. It once didn't: when matching restarts
+            at a branch target inside a window, it credited the windows from there with the target's whole count, including executions already saved by the
+            window around them, and rguistyler's estimated saving came out larger than its dispatches. Now matching tracks each instruction's executions
+            not yet inside a window, and the estimate equals the counting build's dispatches exactly (held-out fib: 8,306,175,181 both ways).
+        </p>
+        <p>
+            The bound overcounts, since overlapping windows compete for the same instructions. So the top 200,000 candidates, plus every
+            executed loop, are re-ranked twice by how much they actually save when matched the way the loader matches, and the top 100,000 are kept.
+            Keys and loops share one ranking. Ties go by name, so the same profiles always give the same library:
+        </p>
+<!-- code library.py 143-174 -->
+        <p class="prof">
+            One ranking for keys and loops is recent. An earlier version let a loop claim the windows inside it, so keys used only inside training loops
+            ranked lower. Bullet got 4.8% slower: other programs run the same windows outside loops. Keys are ranked by their use everywhere.
+            More keys didn't help either: 150,000 kept every program within 1% and grew the binary to 32&nbsp;MB; windows of up to 12 instructions changed
+            the geomean by 0.3%.
+        </p>
+        <p>
+            The output is a text file: <code>k WEIGHT NAMES</code> for a key, followed by its <i>forms</i>, each a variant
+            (<code>v CLASSES</code>) or a whole loop (<code>v CLASSES loop WEIGHT</code>). From fib's held-out library:
+        </p>
+<pre><code class="language-plaintext">k 0.666667 r_i32_mul_sss r_i32_add_sis r_i32_ne_rst h_br
+k 0.434552 r_i32_shl_sis r_i32_add_ris r_i32_add_bis r_i32_store_br r_i32_add_sir r_i32_store_rb r_i32_add_sis r_i32_ne_rit
+v 0.1.2.3.0.1.1 loop 0.512086</code></pre>
+
+        <p>
+            <b>Three kinds of fused handler.</b> Back in the generator, a key becomes up to three kinds of handler, all from the same fragments and the
+            same renderer with a different <i>binding</i>:
+        </p>
+        <ul>
+            <li>A <b>superinstruction</b> renders its components in a row with the plain frame binding, then one dispatch (that's <code>handler</code>
+                from Part 2, with more than one component).</li>
+            <li>A <b>variant</b> is for a window where the same slot shows up more than once: each <i>slot class</i> becomes a C variable, read once and
+                written through. A local read four times costs one load.</li>
+            <li>A <b>loop form</b> runs a whole single-block loop in one handler. Every slot class is a C variable for the whole loop, every operand
+                word is read once before it, the back edge becomes <code>continue</code>, and the variables are stored back at every exit.</li>
+        </ul>
+<!-- code gen_rir.py 717-823 -->
+        <p class="prof">
+            <b>Variants:</b> in executed superinstructions, 22&ndash;23% of slot fields name a slot an earlier component of the same window already read or
+            wrote. Reading it again costs a load; reading it after a write costs the 6.7-cycle forward; Liftoff would have it in a register. A variant
+            keeps it in a C variable instead, which clang puts in a register.
+            1.343 &rarr; 1.290: rguistyler 16.7% faster, pathfinding 6.1%. Four per key instead of one: 1.292 &rarr; 1.285. The first version loaded a class
+            inside one arm of a <code>select</code>'s <code>?:</code>, so on the other arm the variable was never loaded, and boa looped forever; bisecting
+            over the variants found it, and now classes load at the start of the component that first reads them.
+        </p>
+        <p class="prof">
+            <b>Loop forms:</b> 1.480 &rarr; 1.437. Pathfinding got 17.8% faster: 31% of its dispatches are one byte-copy loop, which two other programs also
+            run (its unfused build went from 2,651 to 2,046&nbsp;ms). A loop form is the closest wint gets to what Liftoff does: one handler, the loop's
+            body as straight-line machine code, a predicted backward branch. Allowing exits inside loops and loops closed by a <code>br</code>: 1.437 &rarr; 1.394,
+            rguistyler 22.1% faster, because 28% of its dispatches are two 8-instruction loops with an exit that other programs share (158.8 &rarr; 123.3&nbsp;ms
+            unfused). Longer loops, up to 64 instructions with branches inside, would cover a third of commanderkeen's and funky-kart's dispatches, but no
+            other program has those loops, so a held-out library never would.
+        </p>
+        <p class="prof">
+            What a superinstruction must <i>not</i> do: keys used to lump f32 and f64 add, sub, mul and div into one component that branched on the
+            operation, to make more windows match. Removing that made bullet 5% faster (it ran 37 million of those branches, and its instructions fell 14%);
+            putting it back once made mandelbrot 36% slower, because the branch sat on its floating-point critical path.
+        </p>
+        <p>
+            The loop form of the multiplyInt loop, as generated, is a C loop over C variables:
+        </p>
+<pre><code class="language-c">H(f_..) {
+    V c0 = SL(F0(w0)); V c1 = SL(F2(w0)); V c2 = SL(F0(pc[3].u)); V c3 = SL(F0(pc[5].u));
+    for (;;) {
+        c0 = (uint32_t)((uint32_t)c1 * (uint32_t)c0);           /* acc = k * acc */
+        c2 = (uint32_t)((uint32_t)c2 + (uint32_t)HI32(P3));     /* i++ */
+        if ((uint32_t)c2 != (uint32_t)c3) continue;             /* while i != n */
+        break;
+    }
+    SL(F0(w0)) = c0; SL(F2(w0)) = c1; SL(F0(pc[3].u)) = c2; SL(F0(pc[5].u)) = c3;
+    NEXT(7);
+}</code></pre>
+        <p>
+            ...which clang compiles to the loop you'd write by hand, having turned <code>i != n</code> into a down-counter on its own:
+        </p>
+<pre><code class="language-plaintext">loop:
+  mul   w25, w25, w10
+  adds  w13, w13, w12
+  b.ne  loop</code></pre>
+        <p>
+            Reading the library, generating every key's handlers, and writing the link order: hottest handlers first, so the code a program
+            actually runs sits together in the binary.
+        </p>
+<!-- code gen_rir.py 832-875 -->
+        <p class="prof">
+            <b>Link order.</b> Bullet once lost 22% of its cycles to instruction delivery: it runs 3,457 distinct handlers, scattered through a 25&nbsp;MB binary,
+            and the instruction cache is 192&nbsp;KB. Linking in order of bullet's own counts made it 11.5% faster, an upper bound using data the protocol
+            doesn't allow. Ordering by the training programs' use: 1.277 &rarr; 1.266, bullet 4.8% faster. Today wint's front end adds
+            +5% of a Liftoff run to bullet and +23% to funky-kart: about 1,300 of the handlers
+            funky-kart runs aren't used by any training program, so nothing can place them, while Liftoff lays out each function's code contiguously.
+            Profile-guided optimization of wint itself went the other way: 25&ndash;44% slower,
+            because clang compiled the handlers the training programs rarely use as cold code, and a held-out program uses lots of them.
+        </p>
+        <p>
+            And the tables the matcher needs: each key's handler ids, its superinstruction, and its forms with their slot classes.
+        </p>
+<!-- code gen_rir.py 910-936 -->
+
+        <p>
+            <b>Matching.</b> At load time, after translation, wint goes through the code once and decides, at every instruction, whether it starts a fused
+            handler. The important property is in the comment: only the first handler word of a matched window is replaced, and every operand word stays
+            where it is. So a branch that lands in the middle of a window just runs the original instructions from there. No correctness argument needed.
+        </p>
+<!-- code wint.c 1749-1762 -->
+        <p>
+            Keys are sequences of handler ids, looked up in a hash table that also knows every key's prefixes, so a window grows one instruction at
+            a time and stops the moment nothing starts that way:
+        </p>
+<!-- code wint.c 1763-1808 -->
+        <p>
+            Slot classes number a window's slot fields by first occurrence, the same way the profiler did, so <code>local 7, local 3, local 7</code>
+            is <code>0.1.0</code> in any program. And <code>sb_loop</code> recognizes the loops a loop form can run: up to 16 instructions, closed by a
+            compare-and-branch (or a <code>br</code> after an exit) back to the start, no branch landing inside, exits only forward.
+        </p>
+<!-- code wint.c 1809-1869 -->
+        <p>
+            The matcher. At each instruction: a loop starting here with a loop form for its classes wins, and matching continues after the loop.
+            Otherwise the longest key, as its variant if one fits the window's slot classes, else as the superinstruction. After a window that
+            contains a branch target, matching restarts at that target, so code that branches into the middle gets fused windows of its own.
+        </p>
+<!-- code wint.c 1908-2022 -->
+        <p class="prof">
+            <b>Windows through branch targets:</b> a window used to end before every branch target, so a target reached both by a jump and by falling through
+            split the code on both sides. In fib, a lone constant at an <code>else</code> and the join after it ran 8% of all dispatches. Since fusion only
+            rewrites the window's first handler word, a window may run straight through a target: 1.268 &rarr; 1.255, pathfinding 5.1% faster, fib 1.6%
+            (its dispatches fell 8.4%, its time less: fib's time is the latency chain into its branches). Without the restart at a window's end, rguistyler
+            dispatched 12% more: the path that went through the target continued inside the target's own window, unfused.
+        </p>
+        <p class="prof">
+            Things that cut dispatches and still lost: canonical forms (compares always branching on true, commutative operands in one order) cut
+            dispatches by up to 12% and made the geomean 1.122 &rarr; 1.136, fib 7.3% slower, because its entry compare now branched the other way;
+            relaxed matching (an instruction matching a key in a different but equivalent operand form) cut bullet's dispatches 11% and made it 2% slower, by
+            reading a mirrored value back from its slot. Fewer dispatches only help when they're on the critical path.
+        </p>
+        <p>
+            And here's the end of <code>load()</code> that drives it all: analyze and translate every function, mark instruction starts and branch
+            targets, turn ids into handler pointers, scale slot fields, fuse, re-lane, and resolve branch targets and callees to pointers.
+        </p>
+<!-- code wint.c 2189-2219 -->
+        <div class="digression">
+            <h2>What part 3 was worth</h2>
+            <ul>
+                <li><b>Superinstructions from other programs</b> are the difference between the register engine's 2.52&times; without them and everything above.
+                    Held out, fib's library leaves 61% of its dispatches, funky-kart's 54%, pathfinding's 34%, rguistyler's 12%.</li>
+                <li><b>Removing opcode classes from keys</b> (keys had lumped f32/f64 add/sub/mul/div into one component that branched on the operation): 1.511 &rarr; 1.497, bullet 5% faster.</li>
+                <li><b>Whole-loop handlers</b>: 1.480 &rarr; 1.437. Pathfinding got 17.8% faster: 31% of its dispatches are one byte-copy loop that two other programs
+                    also run. Shared code, the kind the figure says to expect.</li>
+                <li><b>Loops with exits</b>, and <code>while</code>-style loops closed by a <code>br</code>: 1.437 &rarr; 1.394. Rguistyler 22.1% faster: 28% of its
+                    dispatches are two 8-instruction loops with an exit that other programs share.</li>
+                <li><b>Slot-class variants</b>: 1.343 &rarr; 1.290, and four per key instead of one, 1.285. Rguistyler 16.7%, pathfinding 6.1%.</li>
+                <li><b>Link order</b>: 1.277 &rarr; 1.266, bullet 4.8%: it runs about 3,400 distinct handlers, which were scattered through the binary.</li>
+                <li><b>Windows through branch targets</b>: 1.268 &rarr; 1.255, pathfinding 5.1%. In fib, a lone constant at an <code>else</code> and the join after it had been
+                    8% of all dispatches.</li>
+                <li><b>Never using the program's own windows</b> (a stricter protocol, not an optimization): 1.255 &rarr; 1.259. Almost all the held-out speed comes from other programs.</li>
+                <li><b>Loops as forms of keys</b>, one matcher and one ranking: 1.125 &rarr; 1.122. Mostly a simplification that didn't cost anything.</li>
+            </ul>
+        </div>
+
+        <h2>How original is a program, in register form?</h2>
+        <p>
+            Back to the first figure, now over what the keys are actually made of. Every replay's register code, dumped with
+            <code>WINT_STATIC</code> straight after translation, is 6.1 million register instructions against 13.1 million Wasm opcodes:
+            each register instruction does the work of 2.15 opcodes. Same counting as before, windows of <i>k</i> register instructions,
+            by how many programs contain them:
+        </p>
+        <div class="center">
+            <img src="img/data_driven_interpreting/windows_rir.svg" width="100%" class="invertible"><br>
+            <i>Top: windows of register instructions, as superinstruction keys name them. Bottom: the share found in more than one program,
+            with each window's length counted in the Wasm opcodes it covers, against the curve from the first figure.</i>
+        </div>
+        <p>
+            A register instruction says a lot more than an opcode. <code>r_i32_add_sis</code> isn't just an add, it's an add of a slot and an
+            immediate into a slot, so there are 2,234 distinct ones against 175 opcodes. Per instruction, that makes register code look less
+            shared: 49% of pairs appear in two or more programs, against 78% of opcode pairs.
+        </p>
+        <p>
+            But count the Wasm each window covers and the two curves land on top of each other. Four register instructions (about 8.6 opcodes)
+            are 19% shared, right between 8 and 9 opcodes' 21% and 15%. Eight register instructions (about 17 opcodes) are 6.1% shared, against 5.6%
+            for 17 opcodes. Spelling out where every operand comes from costs nothing in how well code transfers between programs, and it's what
+            lets a key compile to straight-line code with every operand in place. The in-place engine's keys named the wrong details instead (which local,
+            how long its LEB was), and transferred far worse: held out, commanderkeen dispatched 2.03 billion times under them against 0.89 billion under register keys.
+        </p>
+        <p>
+            The libraries are still there too: <code>memcpy</code> is the band in 18 programs out to 32 register instructions, and Emscripten's
+            runtime and the raylib tools run past 64. Keys are at most 8 instructions, the steep part of the curve. Past that, what a library can reuse is mostly loops, through loop forms of up to
+            16 instructions, and shared loops are where pathfinding's and rguistyler's biggest single wins in Part 3 came from.
+        </p>
+
+        <h2>Where it lands</h2>
+        <p>
+            Held out, wint runs at 1.135&times; Liftoff: commanderkeen 0.51&times;, sandspiel 0.96&times;, mandelbrot 1.08&times;, rguistyler 1.13&times;,
+            fib 1.17&times;, pathfinding 1.19&times;, bullet 1.71&times; and funky-kart 1.91&times;.
+        </p>
+        <p>
+            The two slow ones are slow for the reason this whole post is about. Bullet and funky-kart share less with the other programs than anyone else:
+            held out, funky-kart's library leaves 54% of its dispatches, while a library that included its own code would leave 18% and run it about
+            16% faster. About half of bullet's dispatches are f32 handlers no key covers, and its float code doesn't look like anyone else's. More data, or data closer to them, is the fix, not a cleverer handler.
+        </p>
+        <p>
+            Plenty didn't work, too: profile-guided optimization of the interpreter itself (25&ndash;44% slower, because it compiled the handlers training programs
+            rarely use as cold code, and a held-out program uses lots of them), canonicalizing compares (fewer dispatches, slower), integer pins (they break
+            superinstructions), loading each operand field with its own load (fewer instructions, every program slower). The pattern is the same as the
+            word-with-the-handler lesson: what matters is the chain of loads a hot path waits on, not how many instructions it retires.
+        </p>
+        <p>
+            Which brings it back to rigs, shader graphs and query plans. They have the same shape: a fixed set of operations, a corpus of real graphs
+            people have built, and a few subgraphs that everyone uses because they come from the same library. Profile the corpus, compile the common
+            pieces into the evaluator, and match them when a graph loads. No JIT required.
+        </p>
+    </body>
+</html>
