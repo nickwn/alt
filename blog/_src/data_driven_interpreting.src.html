@@ -11,6 +11,7 @@
         <script src="site.js" defer></script>
     </head>
     <body>
+        <style>p.bg,ul.bg li{}p.bg{border-left:3px dotted var(--line);padding-left:.9em}ul.bg li{margin-bottom:.45em}</style>
         <style>table.data{border-collapse:collapse;font-size:.78em;line-height:1.35;margin:1.2em 0;width:100%;font-variant-numeric:tabular-nums}table.data th,table.data td{padding:.3em .45em;text-align:right;border-bottom:1px solid var(--line)}table.data th{font-weight:400;color:var(--muted)}table.data td:first-child,table.data th:first-child{text-align:left}.tablewrap{overflow-x:auto}p.prof{border-left:3px solid var(--line);padding-left:.9em}</style>
         <h1>Data Driven Interpreting</h1>
         <p>
@@ -89,6 +90,57 @@
             short, common stuff, and very well on code that leans on shared libraries.
         </p>
 
+
+        <h2>Two machines in five minutes</h2>
+        <p>
+            This post lives between two machines: the one Wasm describes and the one the interpreter actually runs on. Here's just enough of each.
+        </p>
+        <h3>WebAssembly</h3>
+        <ul class="bg">
+            <li><b>A module</b> is a list of sections: types (function signatures), imports, functions, a table, a memory, globals, exports,
+                element and data segments (initial contents for the table and memory), and the code. Everything is decoded once at load.</li>
+            <li><b>Four value types</b> matter here: <code>i32</code>, <code>i64</code>, <code>f32</code>, <code>f64</code>. Integers have no
+                sign; the operation decides (<code>i32.div_s</code> vs <code>i32.div_u</code>). About 175 opcodes are in play across the 27 replays.</li>
+            <li><b>A stack machine, validated.</b> Instructions pop operands and push results, and every function is validated before it runs:
+                the stack's height and types are known statically at every instruction. A Wasm stack is really a set of numbered temporaries in
+                disguise, which is what Part 2 exploits.</li>
+            <li><b>Locals</b> are a function's parameters plus declared variables, read and written with <code>local.get</code>,
+                <code>local.set</code> and <code>local.tee</code> (set and keep it on the stack). Declared locals start at zero, every call.</li>
+            <li><b>Structured control flow.</b> There's no goto. <code>block</code>, <code>loop</code> and <code>if</code> nest, and
+                <code>br n</code> jumps to the <i>n</i>th enclosing label: the end of a block, or the start of a loop. <code>br_if</code> is
+                conditional, <code>br_table</code> is a jump table over labels.</li>
+            <li><b>Linear memory</b> is one flat, resizable byte array in 64&nbsp;KiB pages. A load or store takes a 32-bit address from the stack and
+                adds a constant offset from the instruction.</li>
+            <li><b>Calls</b> go straight to a function index, or through a table with <code>call_indirect</code>, which checks the callee's
+                signature at run time (function pointers, in C terms).</li>
+            <li><b>Traps.</b> Anything undefined in C is defined in Wasm, and the rest traps: out-of-bounds memory, division by zero,
+                <code>unreachable</code>, a bad indirect call. A trap ends the run, deterministically, in every engine.</li>
+        </ul>
+        <h3>AArch64, and the M2 Pro it runs on</h3>
+        <ul class="bg">
+            <li><b>Registers.</b> 31 general registers, <code>x0</code>&ndash;<code>x30</code>, 64 bits each; <code>w9</code> is the low 32 bits of
+                <code>x9</code>, and writing it zeroes the top half, which is exactly Wasm's <code>i32</code>. Separately, 32 SIMD and float registers
+                <code>v0</code>&ndash;<code>v31</code>; <code>s0</code> and <code>d0</code> are the low 32 and 64 bits of <code>v0</code>.
+                Moving a value between the two files takes an <code>fmov</code>.</li>
+            <li><b>Load-store.</b> Arithmetic works on registers only; memory is touched by <code>ldr</code> and <code>str</code>. An address is a
+                base register plus an immediate (<code>[x21, #16]</code>) or plus another register, optionally zero-extended from 32 bits or shifted
+                (<code>[x8, w27, uxtw]</code>). <code>ldp</code> and <code>stp</code> load or store two registers at once, and a trailing
+                <code>!</code> updates the base register in the same instruction.</li>
+            <li><b>Branches.</b> <code>b.ne</code> and friends branch on the flags a <code>cmp</code> (or <code>adds</code>, <code>subs</code>)
+                set; <code>cbz</code> branches on a register being zero. <code>br x0</code> jumps to the address in <code>x0</code>,
+                <code>blr</code> calls through a register, and <code>ret</code> returns to the address in <code>x30</code>.</li>
+            <li><b>Calling convention.</b> Normally (AAPCS64) arguments go in <code>x0</code>&ndash;<code>x7</code>, and <code>x19</code>&ndash;<code>x28</code>
+                are callee-saved, so a function that wants them must save and restore them. Interpreters hate that; Part 1 shows how wint opts out.</li>
+            <li><b>The core.</b> An M2 Pro performance core decodes up to 8 instructions a cycle and keeps hundreds in flight, out of order. Its M1 ancestor has
+                three load units (Vol. 1); this one has a 128&nbsp;KB L1 data cache and a 192&nbsp;KB L1 instruction cache, and macOS uses 16&nbsp;KiB pages. It runs
+                ahead by <i>predicting</i> every branch, including the targets of indirect ones, with history-based predictors (ITTAGE-style for
+                indirect branches, AArch64-Explore Vol. 4): the prediction uses the path that led here, not just where the branch is. A wrong guess
+                throws away everything fetched after the branch.</li>
+            <li><b>What a core like this rewards</b>: short dependency chains (it can run lots of independent work at once, but not a chain faster
+                than its latency), predictable branches, and values in registers. What an interpreter naturally produces is the opposite: every
+                instruction loads its operands from memory, stores its result back, and ends in an indirect branch. The rest of this post is about
+                undoing that, one piece at a time.</li>
+        </ul>
 
         <h2>How I measure</h2>
         <p>
@@ -172,6 +224,14 @@
             Together, a chain of handlers that tail-call each other keeps every argument in the same register forever:
             no stack frames, no spills, no returns.
         </p>
+        <p class="bg">
+            <b>AArch64:</b> under the normal convention, a chain of handlers would spill the interpreter's state at every call boundary that ran out
+            of argument registers, and save callee-saved registers in every handler that touched them. <code>preserve_none</code> makes the callee
+            save nothing and turns most general registers into argument registers, so <code>pc</code>, <code>fp</code>, memory, the operand word and
+            all the value registers ride in fixed registers forever: in the handler below, <code>pc</code> is always <code>x20</code>,
+            <code>fp</code> always <code>x21</code>. And <code>musttail</code> makes "call the next handler" a plain <code>br</code>, never a
+            <code>blr</code>, so nothing ever returns and the stack never grows.
+        </p>
 <!-- code wint.c 26-32 -->
         <p class="prof">
             <b>On an M-series core</b>, a handler's last instruction is a <code>br</code> to the next handler. Each of those branches is a separate site
@@ -214,6 +274,12 @@
             <code>SIGTRAP</code> handler turns into a <code>siglongjmp</code>. Everything else is a page fault: linear memory, the stacks and the
             function table all end in unmapped guard regions, and the <code>SIGSEGV</code> handler works out which trap you hit from the address.
         </p>
+        <p class="bg">
+            <b>Wasm:</b> a trap isn't something the program can catch, not even with Wasm's newer exception handling; it ends the computation, and the embedder
+            gets an error. So a trap only has to stop cleanly, and the interpreter is free to make the common path pay nothing for it.
+            <b>AArch64:</b> <code>brk #n</code> is a breakpoint instruction that raises <code>SIGTRAP</code>; one 4-byte instruction on a path that's
+            never taken costs nothing but its space.
+        </p>
 <!-- code wint.c 152-189 -->
         <p class="prof">
             <b>Why signals:</b> a bounds check is a compare and a branch on every memory access and every <code>call_indirect</code>. Liftoff on
@@ -225,10 +291,20 @@
         <p>
             Reading the binary is LEB128 all the way down:
         </p>
+        <p class="bg">
+            <b>Wasm:</b> LEB128 stores an integer 7 bits per byte, low bits first, with the top bit of each byte saying "more follows". 624,485 is
+            <code>e5 8e 26</code>; small numbers, which is most of them, are one byte. Constants use the signed variant, so
+            <code>i32.const -1</code> is the single byte <code>7f</code>. It's compact and slow to decode, which is one more reason to decode once.
+        </p>
 <!-- code wint.c 190-215 -->
         <p>
             Value helpers. The f32 pair is the one interesting bit: an f32 slot is read straight into a float register (<code>ldr s</code>)
             and written as the whole float register (<code>str d</code>), so a float never takes a detour through an integer register.
+        </p>
+        <p class="bg">
+            <b>AArch64:</b> integers and floats live in separate register files, with separate execution units. <code>ldr s0, [...]</code> loads 32 bits
+            straight into a float register, so the value never visits an integer register; an <code>fmov</code> between the two files is cheap to issue
+            but it's an extra step on the value's dependency chain, and a round trip costs 10 cycles (measured below).
         </p>
 <!-- code wint.c 216-255 -->
         <p class="prof">
@@ -244,12 +320,25 @@
             Wasm's integer and float semantics, which C doesn't quite share: rotates, division that traps, NaN-aware min/max, and
             float-to-int conversions that trap when out of range.
         </p>
+        <p class="bg">
+            <b>Wasm vs C vs AArch64:</b> Wasm takes shift counts mod 32 (or 64), where C calls a shift by 32 undefined. <code>i32.div_s</code> traps on
+            division by zero and on <code>INT_MIN / -1</code>; C leaves both undefined, and AArch64's <code>sdiv</code> quietly answers 0 and
+            <code>INT_MIN</code>, so the trap has to be an explicit check. <code>f32.min</code> returns NaN if either input is NaN and orders &minus;0 below
+            +0, which C's <code>fminf</code> doesn't promise, but AArch64's <code>fmin</code> does. And <code>i32.trunc_f32_s</code> traps on NaN or an
+            out-of-range float, where <code>fcvtzs</code> saturates. Each mismatch is a few lines below.
+        </p>
 <!-- code wint.c 256-371 -->
         <p>
             <b>Memory without bounds checks.</b> Linear memory is an 8&nbsp;GiB reservation, opened 64&nbsp;KiB page by page as the program grows it.
             A Wasm address is a 32-bit index plus a 32-bit offset, so no access can land past 8&nbsp;GiB&nbsp;+&nbsp;64&nbsp;KiB, and an access
             needs no comparison at all. The order of the additions in <code>ADDR</code> is deliberate: <code>mem + off</code> depends only on the
             operand word, which arrives with the handler, so it's ready before the index comes back from its slot.
+        </p>
+        <p class="bg">
+            <b>Wasm:</b> a wasm32 memory is at most 4&nbsp;GiB (65,536 pages), and an access's address is its 32-bit index plus the instruction's
+            32-bit offset, computed without wrapping. <b>AArch64:</b> the load form <code>[x8, w27, uxtw]</code> zero-extends a 32-bit register as part of
+            computing the address, so the Wasm index goes into the access exactly as Wasm defines it, with no extra instruction. Reserving 8&nbsp;GiB of
+            address space costs nothing until pages are touched; it's only page tables.
         </p>
 <!-- code wint.c 372-387 -->
         <p class="prof">
@@ -271,6 +360,10 @@
         <p>
             Every 64-bit reservation goes through one helper, then <code>load()</code> walks the sections. Types get a canonical id
             (the first identical type), so <code>call_indirect</code> can check a signature by comparing one integer.
+        </p>
+        <p class="bg">
+            <b>Wasm:</b> type equality is structural: two signatures declared separately with the same parameters and results are the same type, and
+            <code>call_indirect</code> must accept either. Canonicalizing at load time turns that into one integer compare at run time.
         </p>
 <!-- code wint.c 2023-2076 -->
         <p>
@@ -317,6 +410,12 @@
             Wasm is a stack machine. <code>local.get 3; local.get 0; i32.mul; local.set 0</code> pushes two values, multiplies, and pops the result
             into a local: four instructions, four dispatches, and every value goes through the stack. My first engine interpreted that bytecode
             more or less in place, and it ran at 2.04&times; Liftoff even with superinstructions. Replacing it with a translator to <i>register form</i> got that to 1.81&times;.
+        </p>
+        <p class="bg">
+            <b>Wasm:</b> validation is what makes this possible. Every instruction's effect on the stack is fixed by its type, and at a merge point
+            (the end of a block, a branch to a label) the stack must have the same shape on every path. So the stack height at each instruction is a
+            compile-time constant, and "the value at height 3" is a fixed place in the frame, a register in all but name. Liftoff relies on exactly
+            the same property to allocate registers in one pass.
         </p>
         <p>
             In register form, each instruction names where its operands are. The four instructions above become one:
@@ -466,6 +565,12 @@ r_i32_ne_rst  : { ⟦D w 5⟧ V v_ = (uint32_t)(r) != (uint32_t)(⟦R w 2⟧); i
             The return-stack top lives in registers (<code>lpc</code>, <code>lfp</code>), so a return jumps to an address that's been in a register
             since the call:
         </p>
+        <p class="bg">
+            <b>Wasm:</b> a <code>call</code> pops the callee's parameters off the caller's stack and pushes its results, so the arguments already sit
+            in the caller's top slots, in order: that's why the callee's frame can simply start there. <b>AArch64:</b> a native call is
+            <code>bl</code>, which puts the return address in <code>x30</code>; <code>ret</code> jumps back, and the core's return-address stack
+            predicts it almost perfectly. wint's return is a <code>br</code> through <code>lpc</code>, predicted by the indirect predictor instead.
+        </p>
 <!-- code gen_rir.py 477-535 -->
         <p class="prof">
             <b>The return stack's top in registers.</b> A call used to push <code>{pc, fp}</code> with a post-incremented store, and a return popped them a
@@ -577,6 +682,12 @@ r_i32_ne_rst  : { ⟦D w 5⟧ V v_ = (uint32_t)(r) != (uint32_t)(⟦R w 2⟧); i
             Structured control flow, with a control stack. Forward branches record where their target word is and get patched when the label
             shows up; a loop's label is its start. A branch carrying values moves them to the target's home slots first.
         </p>
+        <p class="bg">
+            <b>Wasm:</b> because control flow is structured, every branch target is a label that's still open when the branch is seen: a
+            <code>loop</code>'s start (already emitted, so the target is known) or a block's end (not yet emitted, so it's patched later). A one-pass
+            translator never needs a control-flow graph. Block types can also carry values, <code>(block (result i32) ...)</code>, which is the
+            "branch carrying values".
+        </p>
 <!-- code wint.c 720-818 -->
         <p>
             Picking each operand's source. There are six: a slot, an immediate, the accumulator (because it was the last result, or mirrors the slot),
@@ -591,6 +702,11 @@ r_i32_ne_rst  : { ⟦D w 5⟧ V v_ = (uint32_t)(r) != (uint32_t)(⟦R w 2⟧); i
 <!-- code wint.c 839-892 -->
         <p>
             The third rewrite: a compare followed by <code>br_if</code> or <code>if</code> becomes one compare-and-branch, with no boolean ever stored.
+        </p>
+        <p class="bg">
+            <b>AArch64:</b> comparisons don't produce a value; <code>cmp</code> sets the NZCV flags and <code>b.ne</code> reads them. Apple's decoder
+            fuses a compare with the branch after it into a single operation (AArch64-Explore Vol. 1). Wasm's <code>i32.ne</code> produces a 0 or 1 that
+            the next <code>br_if</code> tests; doing that literally would be a <code>cset</code>, a store, a load and a <code>cbnz</code>.
         </p>
 <!-- code wint.c 893-937 -->
         <p class="prof">
@@ -693,6 +809,13 @@ r_i32_ne_rst  : { ⟦D w 5⟧ V v_ = (uint32_t)(r) != (uint32_t)(⟦R w 2⟧); i
             <i>superinstruction</i>: one handler doing several instructions' work. The question is which sequences deserve one, and that's where the
             figure from the start comes back. Short sequences are shared across programs, a few long ones come from shared libraries.
             So: profile a bunch of programs, pick the sequences that would have saved the most dispatches, compile them in, and match them at load time.
+        </p>
+        <p class="bg">
+            <b>AArch64:</b> "can't see past it" is literal. Fetch runs ahead of execution by following predictions; at a <code>br x0</code> it fetches
+            from wherever the predictor says, long before <code>x0</code> is known. Most of the time that's right, and an 8-wide core keeps itself
+            fed. When it's wrong, the work fetched along the wrong path is discarded and fetch restarts from the real target, so an unpredictable
+            dispatch costs the whole depth of the pipeline. A superinstruction has fewer of these branches, and its internal control flow becomes
+            ordinary conditional branches, each with its own predictor entry.
         </p>
         <p>
             The rule that keeps this honest: a program never gets a library built from its own profile. Each of the eight measured programs runs with a
@@ -816,6 +939,11 @@ v 0.1.2.3.0.1.1 loop 0.512086</code></pre>
 }</code></pre>
         <p>
             ...which clang compiles to the loop you'd write by hand, having turned <code>i != n</code> into a down-counter on its own:
+        </p>
+        <p class="bg">
+            <b>AArch64:</b> <code>adds</code> is an add that also sets the flags, so the loop's compare is folded into the counter update; the
+            "<code>i != n</code>" test has become "the counter isn't zero yet". Three instructions per iteration, and the multiply's 3-cycle latency is
+            all that's left of the loop's cost.
         </p>
 <pre><code class="language-plaintext">loop:
   mul   w25, w25, w10
