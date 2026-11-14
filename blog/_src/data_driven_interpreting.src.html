@@ -159,8 +159,13 @@
                 One gotcha cost me a whole profiling sweep: macOS strips <code>DYLD_INSERT_LIBRARIES</code> when it launches a protected binary, so a
                 <code>/bin/sh</code> wrapper around wint quietly hashed 128&nbsp;MB of rguistyler's memory into every "interpreter" measurement.</li>
             <li><b>Where the cycles go</b> is Instruments' CPU Counters template, which splits each cycle into useful work, back-end stalls
-                (mostly waiting on loads), branch mispredicts, and front-end stalls (fetching instructions), for both wint and Liftoff. Subtracting
-                Liftoff's cycles in each category from wint's gives what the interpreter <i>adds</i>, category by category.</li>
+                (mostly waiting on loads), discarded work, and front-end stalls (fetching instructions), for both wint and Liftoff. Subtracting
+                Liftoff's cycles in each category from wint's gives what the interpreter <i>adds</i>, category by category. "Discarded" is
+                easy to misread as mispredicts, and I did at first. It also holds fetch that a slower branch predictor re-steered a few cycles in (a
+                <i>fetch restart</i>, about 3 cycles, with no mispredict), and the issue slots left empty when a short handler ends in a taken
+                branch; for an interpreter, mispredicts are the smaller part. The real counts come from two counting modes the default template
+                leaves out, <i>Discarded Sampling</i> (mispredicted branches, by kind) and the fetch-restart count, recorded with a copy of the
+                template whose counting mode is changed.</li>
             <li><b>Dispatches</b> come from the counting build (Part 3), which counts every instruction it runs.</li>
         </ul>
         <p>
@@ -182,15 +187,22 @@
             <li><b>The instruction cache is 192&nbsp;KB</b> and each indirect branch has its own prediction (Vol. 4). Liftoff's code has almost
                 no indirect branches; an interpreter has one per dispatch. Ending every handler in its own <code>br</code> gets per-handler
                 prediction for free; hot handlers that don't fit in 192&nbsp;KB pay at fetch.</li>
+            <li><b>A dispatch costs about 1, 4 or 18 cycles</b>, depending on how its <code>br</code> is predicted. Fetch is steered by a fast
+                <i>fetch predictor</i> (a BTB) that remembers one target per branch, the last one; slower predictors (ITTAGE-style for indirect branches,
+                keyed by recent branch history) check its guess a few cycles later and re-steer fetch if they disagree, and only when both are
+                wrong does the mistake reach the out-of-order core and get flushed (Vol. 4). Measured with wint's own dispatch sequence: about
+                1 cycle when a handler's next handler is the same as last time, about 3 more when it differs but history predicts it (a
+                <i>fetch restart</i>, not a mispredict), and about 17 more for a real mispredict (a conditional branch's costs the same).</li>
         </ul>
         <p>
-            Here's what wint adds to Liftoff's run, held out, today. The last four columns split the extra cycles by where they go, in percent of
-            Liftoff's whole run, so they add up to the cycles ratio minus one; a negative number means wint spends fewer cycles there than Liftoff does:
+            Here's what wint adds to Liftoff's run, held out, today. The four "cycles added" columns split the extra cycles by where they go, in percent of
+            Liftoff's whole run, so they add up to the cycles ratio minus one; a negative number means wint spends fewer cycles there than Liftoff does.
+            The last column is the mispredicts actually counted, at about 17 cycles each, which is a different thing from "discarded":
         </p>
-        <div class="tablewrap"><table class="data"><tr><th rowspan="2">program</th><th rowspan="2">Liftoff's cycles</th><th colspan="2">wint, &times; Liftoff's</th><th colspan="2">added per dispatch</th><th colspan="4">cycles added, in % of Liftoff's run</th></tr><tr><th>cycles</th><th>instr.</th><th>instr.</th><th>cycles</th><th>useful</th><th>back end</th><th>mispredict</th><th>front end</th></tr><tr><td>bullet</td><td>100&nbsp;M</td><td>2.17&times;</td><td>1.67&times;</td><td>+4.8</td><td>+1.6</td><td>+67%</td><td>+21%</td><td>+25%</td><td>+5%</td></tr><tr><td>commanderkeen</td><td>5,867&nbsp;M</td><td>0.53&times;</td><td>0.56&times;</td><td>-8.5</td><td>-2.8</td><td>-14%</td><td>+19%</td><td>-51%</td><td>0%</td></tr><tr><td>fib</td><td>14,043&nbsp;M</td><td>1.16&times;</td><td>1.10&times;</td><td>+0.9</td><td>+0.3</td><td>+21%</td><td>+3%</td><td>-21%</td><td>+13%</td></tr><tr><td>funky-kart</td><td>147&nbsp;M</td><td>2.27&times;</td><td>1.58&times;</td><td>+3.8</td><td>+1.7</td><td>+52%</td><td>+24%</td><td>+28%</td><td>+23%</td></tr><tr><td>mandelbrot</td><td>18,539&nbsp;M</td><td>1.07&times;</td><td>2.00&times;</td><td>+4.6</td><td>+0.2</td><td>+39%</td><td>-33%</td><td>0%</td><td>0%</td></tr><tr><td>pathfinding</td><td>2,238&nbsp;M</td><td>1.16&times;</td><td>0.84&times;</td><td>-2.5</td><td>+0.4</td><td>-1%</td><td>+20%</td><td>-4%</td><td>+1%</td></tr><tr><td>rguistyler</td><td>82&nbsp;M</td><td>1.47&times;</td><td>0.97&times;</td><td>-0.8</td><td>+1.7</td><td>+9%</td><td>+37%</td><td>-4%</td><td>+5%</td></tr><tr><td>sandspiel</td><td>960&nbsp;M</td><td>0.98&times;</td><td>1.14&times;</td><td>+1.3</td><td>0.0</td><td>+24%</td><td>+7%</td><td>-36%</td><td>+1%</td></tr></table></div>
+        <div class="tablewrap"><table class="data"><tr><th rowspan="2">program</th><th rowspan="2">Liftoff's cycles</th><th colspan="2">wint, &times; Liftoff's</th><th colspan="2">added per dispatch</th><th colspan="4">cycles added, in % of Liftoff's run</th><th rowspan="2">counted mis&shy;predicts added</th></tr><tr><th>cycles</th><th>instr.</th><th>instr.</th><th>cycles</th><th>useful</th><th>back end</th><th>discarded</th><th>front end</th></tr><tr><td>bullet</td><td>100&nbsp;M</td><td>2.17&times;</td><td>1.67&times;</td><td>+4.8</td><td>+1.6</td><td>+67%</td><td>+21%</td><td>+25%</td><td>+5%</td><td>+23%</td></tr><tr><td>commanderkeen</td><td>5,867&nbsp;M</td><td>0.53&times;</td><td>0.56&times;</td><td>-8.5</td><td>-2.8</td><td>-14%</td><td>+19%</td><td>-51%</td><td>0%</td><td>-2%</td></tr><tr><td>fib</td><td>14,043&nbsp;M</td><td>1.16&times;</td><td>1.10&times;</td><td>+0.9</td><td>+0.3</td><td>+21%</td><td>+3%</td><td>-21%</td><td>+13%</td><td>0%</td></tr><tr><td>funky-kart</td><td>147&nbsp;M</td><td>2.27&times;</td><td>1.58&times;</td><td>+3.8</td><td>+1.7</td><td>+52%</td><td>+24%</td><td>+28%</td><td>+23%</td><td>+36%</td></tr><tr><td>mandelbrot</td><td>18,539&nbsp;M</td><td>1.07&times;</td><td>2.00&times;</td><td>+4.6</td><td>+0.2</td><td>+39%</td><td>-33%</td><td>0%</td><td>0%</td><td>0%</td></tr><tr><td>pathfinding</td><td>2,238&nbsp;M</td><td>1.16&times;</td><td>0.84&times;</td><td>-2.5</td><td>+0.4</td><td>-1%</td><td>+20%</td><td>-4%</td><td>+1%</td><td>0%</td></tr><tr><td>rguistyler</td><td>82&nbsp;M</td><td>1.47&times;</td><td>0.97&times;</td><td>-0.8</td><td>+1.7</td><td>+9%</td><td>+37%</td><td>-4%</td><td>+5%</td><td>+19%</td></tr><tr><td>sandspiel</td><td>960&nbsp;M</td><td>0.98&times;</td><td>1.14&times;</td><td>+1.3</td><td>0.0</td><td>+24%</td><td>+7%</td><td>-36%</td><td>+1%</td><td>0%</td></tr></table></div>
         <p>
             Read the table by rows and it's three different interpreters. <b>Bullet and funky-kart</b> pay for everything: extra instructions
-            (+67% and +52% of a Liftoff run), waiting on slots, mispredicts and fetch. Their
+            (+67% and +52% of a Liftoff run), waiting on slots, fetch, and real mispredicts (+23% and +36%). Their
             profiles are flat, about 3,400 distinct handlers each, many in no training program's library, so they run closest to an unfused interpreter.
             <b>Pathfinding and rguistyler</b> retire no more instructions than Liftoff and lose almost all of it in the back end
             (+20% and +37%): values handed between handlers through slots, the 6.7-cycle
@@ -199,10 +211,10 @@
             Mandelbrot runs 2.00&times; Liftoff's instructions, +39% of a Liftoff run more in useful
             cycles, and gets 33% back in the back end: Liftoff spends 75% of its
             run waiting on floating-point latency, and wint's extra instructions retire in those gaps. Fib, sandspiel and commanderkeen spend
-            26%, 38% and 52% of Liftoff's run on
-            mispredicts, and wint mispredicts <i>less</i> (-21%, -36% and
-            -51%). BBQ, JSC's baseline compiler, mispredicts little on the same three (see "Against JavaScriptCore"), so the branches
-            themselves are predictable: it's Liftoff's code for them that isn't, not wint that's especially good. Commanderkeen also
+            26%, 38% and 52% of Liftoff's run discarded, and wint much less (-21%, -36% and -51%). That isn't mispredicts: counted, they
+            cost Liftoff about 8%, 1% and 3% of its run, and wint mispredicts no more than Liftoff on any of the three (fib's 69 million are the
+            program's own branches, in both). It's work Liftoff's code makes the core throw away some other way, and BBQ, JSC's baseline
+            compiler, doesn't on fib and sandspiel (see "Against JavaScriptCore"); I haven't found what it is. Commanderkeen also
             retires 0.56&times; Liftoff's instructions, which I haven't explained either. Every optimization below goes after
             one of the first two kinds of overhead.
         </p>
@@ -233,8 +245,10 @@
             <b>On an M-series core</b>, a handler's last instruction is a <code>br</code> to the next handler. Each of those branches is a separate site
             for the indirect branch predictor, so it learns, per handler, what usually comes next: <code>r_i32_add_sis</code> followed by
             <code>r_i32_ne_rst</code>, say. That's the classic argument for threaded code over a <code>switch</code> loop with one shared branch.
-            It isn't free: Liftoff's code has no such branches at all, and wint's mispredicts cost bullet +25% and funky-kart
-            +28% of a Liftoff run beyond Liftoff's own, because their handlers have many successors.
+            It isn't free: Liftoff's code has no such branches at all, and wint's mispredicts cost bullet +23%, funky-kart +36% and
+            rguistyler +19% of a Liftoff run beyond Liftoff's own (counted, at about 17 cycles each), because their handlers have many
+            successors. Elsewhere wint mispredicts no more than Liftoff. A correct guess isn't free either: when the next handler differs
+            from last time, fetch goes the old way until a slower predictor re-steers it, about 3 cycles later.
         </p>
         <p>
             Code is an array of 64-bit words <code>W</code>, and a call's continuation is a <code>Frame</code> on a return stack of its own.
@@ -847,10 +861,10 @@ L 8858370048 13.4 r_i32_mul_sss r_i32_add_sis r_i32_ne_rst # 0.1.0.2.2.3</code><
             wint's run is 2.37&times; Liftoff's cycles instead of 1.23&times; (geomean): pathfinding
             3.13&times; instead of 1.16&times;, fib 2.31&times; instead of
             1.16&times;, and mandelbrot barely moves (1.09&times;), because it's bound by floating-point latency,
-            not dispatch. Unfused, mispredicts become the biggest thing wint adds: +88% of a Liftoff run for
-            fib instead of -21%, +156% for pathfinding instead of
-            -4%. A superinstruction removes the branches the predictor finds hardest, the ones between handlers,
-            which Liftoff's straight-line code never had.
+            not dispatch. Unfused, what grows isn't mispredicts (fib's grow by 5% of a Liftoff run, pathfinding's by under 1%) but fetch
+            restarts, dispatches whose next handler the fetch predictor guessed wrong and a slower predictor fixed a few cycles later: about
+            110% of a Liftoff run for fib instead of 22% fused, 169% for pathfinding instead of 8%. A superinstruction removes dispatches, and
+            with them the branches between handlers, which Liftoff's straight-line code never had.
         </p>
 
         <p>
@@ -1075,25 +1089,25 @@ v 0.1.2.3.0.1.1 loop 0.512086</code></pre>
             on rguistyler).
         </p>
         <p>
-            Over the run phase, measured the way Liftoff's was (the slope between one run and several of one compiled module):
+            Over the run phase, measured the way Liftoff's was (the slope between one run and several of one compiled module). Mispredicts are
+            counted (Discarded Sampling) at about 17 cycles each; fetch restarts at about 3 cycles each, only for the interpreters, since that
+            cost was measured on wint's own dispatch:
         </p>
-        <div class="tablewrap"><table class="data"><tr><th rowspan="2">program</th><th colspan="3">instructions, &times; Liftoff's</th><th colspan="3">cycles, &times; Liftoff's</th><th colspan="4">share of cycles lost to mispredicts</th></tr><tr><th>BBQ</th><th>wint</th><th>IPInt</th><th>BBQ</th><th>wint</th><th>IPInt</th><th>Liftoff</th><th>BBQ</th><th>wint</th><th>IPInt</th></tr><tr><td>bullet</td><td>0.98</td><td>1.67</td><td>11.4</td><td>1.24</td><td>2.17</td><td>17.8</td><td>13%</td><td>5%</td><td>18%</td><td>41%</td></tr><tr><td>commanderkeen</td><td>0.63</td><td>0.56</td><td>7.20</td><td>0.83</td><td>0.53</td><td>5.23</td><td>52%</td><td>25%</td><td>2%</td><td>24%</td></tr><tr><td>fib</td><td>1.04</td><td>1.10</td><td>13.8</td><td>0.82</td><td>1.16</td><td>13.9</td><td>26%</td><td>2%</td><td>5%</td><td>23%</td></tr><tr><td>funky-kart</td><td>0.89</td><td>1.58</td><td>11.0</td><td>0.96</td><td>2.27</td><td>15.3</td><td>14%</td><td>7%</td><td>18%</td><td>41%</td></tr><tr><td>mandelbrot</td><td>0.95</td><td>2.00</td><td>11.9</td><td>1.52</td><td>1.07</td><td>5.50</td><td>0%</td><td>0%</td><td>1%</td><td>37%</td></tr><tr><td>pathfinding</td><td>0.86</td><td>0.84</td><td>10.7</td><td>0.90</td><td>1.16</td><td>13.8</td><td>7%</td><td>3%</td><td>2%</td><td>25%</td></tr><tr><td>rguistyler</td><td>0.94</td><td>0.97</td><td>11.4</td><td>1.12</td><td>1.47</td><td>21.8</td><td>9%</td><td>8%</td><td>4%</td><td>44%</td></tr><tr><td>sandspiel</td><td>0.64</td><td>1.14</td><td>8.69</td><td>0.50</td><td>0.98</td><td>10.7</td><td>38%</td><td>3%</td><td>3%</td><td>45%</td></tr></table></div>
+        <div class="tablewrap"><table class="data"><tr><th rowspan="2">program</th><th colspan="3">instructions, &times; Liftoff's</th><th colspan="3">cycles, &times; Liftoff's</th><th colspan="4">counted mispredicts, % of own cycles</th><th colspan="2">fetch restarts, % of own cycles</th></tr><tr><th>BBQ</th><th>wint</th><th>IPInt</th><th>BBQ</th><th>wint</th><th>IPInt</th><th>Liftoff</th><th>BBQ</th><th>wint</th><th>IPInt</th><th>wint</th><th>IPInt</th></tr><tr><td>bullet</td><td>0.98</td><td>1.67</td><td>11.4</td><td>1.24</td><td>2.17</td><td>17.8</td><td>4%</td><td>3%</td><td>9%</td><td>16%</td><td>22%</td><td>42%</td></tr><tr><td>commanderkeen</td><td>0.63</td><td>0.56</td><td>7.20</td><td>0.83</td><td>0.53</td><td>5.23</td><td>3%</td><td>0%</td><td>2%</td><td>3%</td><td>9%</td><td>37%</td></tr><tr><td>fib</td><td>1.04</td><td>1.10</td><td>13.8</td><td>0.82</td><td>1.16</td><td>13.9</td><td>8%</td><td>4%</td><td>7%</td><td>4%</td><td>19%</td><td>40%</td></tr><tr><td>funky-kart</td><td>0.89</td><td>1.58</td><td>11.0</td><td>0.96</td><td>2.27</td><td>15.3</td><td>8%</td><td>6%</td><td>16%</td><td>12%</td><td>13%</td><td>45%</td></tr><tr><td>mandelbrot</td><td>0.95</td><td>2.00</td><td>11.9</td><td>1.52</td><td>1.07</td><td>5.50</td><td>0%</td><td>0%</td><td>0%</td><td>0%</td><td>1%</td><td>56%</td></tr><tr><td>pathfinding</td><td>0.86</td><td>0.84</td><td>10.7</td><td>0.90</td><td>1.16</td><td>13.8</td><td>0%</td><td>0%</td><td>0%</td><td>0%</td><td>7%</td><td>41%</td></tr><tr><td>rguistyler</td><td>0.94</td><td>0.97</td><td>11.4</td><td>1.12</td><td>1.47</td><td>21.8</td><td>6%</td><td>4%</td><td>11%</td><td>9%</td><td>11%</td><td>47%</td></tr><tr><td>sandspiel</td><td>0.64</td><td>1.14</td><td>8.69</td><td>0.50</td><td>0.98</td><td>10.7</td><td>1%</td><td>2%</td><td>1%</td><td>0%</td><td>3%</td><td>56%</td></tr></table></div>
         <p>
             <b>IPInt is what this post started from.</b> It interprets Wasm bytecode in place: one dispatch per Wasm instruction, operands on a
             stack in memory. It retires 7.20&ndash;13.8&times; Liftoff's instructions, where
-            wint retires 0.56&ndash;2.00&times;, and it loses
-            23&ndash;45% of its cycles to mispredicts, where wint loses
-            18% at most. Those are the two costs of Parts 2 and 3: register form takes the stack traffic out
+            wint retires 0.56&ndash;2.00&times;. It mispredicts no worse than wint (0&ndash;16% of its cycles, wint's 0&ndash;16%), but loses
+            37&ndash;56% of its cycles to fetch restarts, where wint loses 1&ndash;22%: one dispatch per Wasm instruction is that many more
+            guesses for the fetch predictor. Those are the two costs of Parts 2 and 3: register form takes the stack traffic out
             (four Wasm instructions become one handler), and superinstructions take the dispatches out. My own first engine, which interpreted
             bytecode more or less in place, ran at 2.04&times; Liftoff even with superinstructions; IPInt, built for fast startup and small
             memory rather than peak speed, has neither.
         </p>
         <p>
-            <b>BBQ is a check on Liftoff.</b> Earlier, wint mispredicted less than Liftoff on fib, sandspiel and commanderkeen.
-            BBQ settles it: on the same programs it loses 2%, 3% and
-            25% of its cycles to mispredicts, against Liftoff's 26%,
-            38% and 52%. Those programs' branches are predictable; something in the
-            code Liftoff generates for them isn't. That's also most of why wint beats Liftoff on commanderkeen and ties it on sandspiel, and of why
+            <b>BBQ is a check on Liftoff.</b> Earlier, Liftoff discarded 26%, 38% and 52% of its run on fib, sandspiel and commanderkeen
+            without mispredicting much. BBQ discards 2% and 3% on the first two; on commanderkeen it discards 25%, but that's memory-ordering
+            flushes, which Liftoff hardly has. So it's something in the code Liftoff generates for these programs, not the programs. That's also most of why wint beats Liftoff on commanderkeen and ties it on sandspiel, and of why
             BBQ beats Liftoff on all three (and wint on two of them). Mandelbrot is the other way around: BBQ waits in the back end for 84% of its
             cycles, against Liftoff's 75%, retiring 1.25 instructions a cycle; my guess is longer floating-point dependency chains in its loop, but I haven't
             read its code. A baseline compiler's speed depends a lot on a few code-generation choices, which is one more reason to compare against
