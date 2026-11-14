@@ -215,16 +215,27 @@
 <pre><code class="language-c">/*
  * wint: a register-form WebAssembly interpreter for AArch64.
  *
- * At load time each function is translated into a direct-threaded register code: every
- * instruction is a handler pointer followed by pre-decoded operand words. The Wasm operand
- * stack becomes frame slots (locals first, then one slot per stack height), local.get and
- * constants become operands (copy propagation at load time), a result that goes straight
- * into a local.set/tee is written there directly, and a compare feeding br_if/if becomes one
- * compare-and-branch. The translator writes handler ids (gen_rir.py's HT table); once
- * superinstructions and loop handlers are patched in, the code holds handler pointers, reached by
- * tail calls (musttail + preserve_none); branch targets are pointers.
+ * Wasm is a stack machine: `local.get a; local.get b; i32.add; local.set c` pushes two values,
+ * adds them, and pops the sum into c. wint never runs that form. At load time it translates each
+ * function, once, into register code, where those four instructions are one: c = a + b.
  *
- *   wint [-n] [-p PROFILE] FILE.wasm [ENTRY]     (-n: no superinstructions; -p: profile, COUNT build)
+ *   - An instruction is a handler pointer followed by operand words. The first operand word packs
+ *     four 16-bit slot numbers. Slots are the function's frame: its locals first, then one slot
+ *     per Wasm stack height.
+ *   - local.get and constants emit no code. The translator remembers where the value is and gives
+ *     that slot (or the constant, as an immediate) to the instruction that uses it.
+ *   - A result headed for local.set or local.tee is written straight into the local.
+ *   - A compare feeding br_if or if becomes one compare-and-branch.
+ *
+ * There is no dispatch loop. Each handler ends by tail-calling the next one (musttail), under the
+ * preserve_none calling convention, so pc, fp and the interpreter's registers stay in machine
+ * registers for the whole run and handlers have no prologue or epilogue. The translator writes
+ * handler ids (gen_rir.py's HT table); once superinstructions and loop handlers are patched in,
+ * each id becomes its handler's address and each branch target a pointer.
+ *
+ *   wint [-n] [-p PROFILE] FILE.wasm [ENTRY]
+ *     -n  no superinstructions: base handlers only
+ *     -p  write a profile for library.py (only in wint_count, the counting build)
  */
 #include &lt;CommonCrypto/CommonDigest.h&gt;
 #include &lt;setjmp.h&gt;
@@ -254,6 +265,9 @@
         </p>
 <pre><code class="language-c">/* Every Wasm value (i32, i64, f32, f64) lives in a 64-bit V; floats are kept as their bits. */
 typedef uint64_t V;
+/* CC: preserve_none, a calling convention with no callee-saved registers, so a handler is free to
+ * use every register and gets its arguments in registers. MUSTTAIL: the call must compile to a
+ * jump, so a chain of handlers never grows the C stack. */
 #define CC          __attribute__((preserve_none))
 #define MUSTTAIL    __attribute__((musttail))
 #define LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -275,7 +289,9 @@ typedef uint64_t V;
 <pre><code class="language-c">/* A code word W: a handler pointer, an operand word, an immediate or a branch target. */
 typedef union W W;
 
-/* A return-stack entry: where to continue, and the caller's frame. */
+/* Calls keep their own return stack, apart from the value stack. An entry is where a caller
+ * continues and the caller's frame. The innermost one isn't in memory: it's in the lpc and lfp
+ * registers that every handler passes along. */
 typedef struct {
     const W *pc;
     V *fp;
@@ -283,8 +299,17 @@ typedef struct {
 
 /* Four slots at once, for zeroing 32 bytes a store. */
 typedef V V4 __attribute__((vector_size(32), aligned(8)));
-/* REG_PARAMS, REG_ARGS: the registers of the kinds' enabled treatments (gen_rir.py, WINT_REGS) */
+/* wint_regs.h (generated) lists the extra registers every handler passes along, REG_PARAMS and
+ * REG_ARGS: per value kind (integer, f32, f64) an accumulator, the result before last and two
+ * pinned locals, as configured (gen_rir.py, WINT_REGS). */
 #include "wint_regs.h"
+/* A handler's arguments, all in registers for the whole run:
+ *   pc        this instruction: pc[0] is the handler, pc[1] its first operand word
+ *   fp        the current frame: slot i is fp[i]
+ *   mem       the base of Wasm's linear memory
+ *   rs        the return stack's next free entry
+ *   w0        pc[1], loaded by the previous handler together with pc[0] (one ldp)
+ *   lpc, lfp  where the current function returns to, and its caller's frame */
 typedef CC void (*Handler)(const W *pc, V *fp, uint8_t *mem, Frame *rs REG_PARAMS, uint64_t w0, const W *lpc,
                            V *lfp);
 
@@ -306,9 +331,9 @@ union W {
             handler pointer stored in the instruction. Note the last-but-two argument, <code>pc[1].u</code>: the next instruction's operand word
             is loaded along with its handler, more on that later.
         </p>
-<pre><code class="language-c">/* NEXT(n): on to the instruction n words ahead; JUMP(t): to instruction t. Both pass the next
- * instruction's first operand word (pc[1].u) as w0, so clang loads it together with the handler
- * pointer (one ldp), then tail-call the handler. */
+<pre><code class="language-c">/* NEXT(n): on to the instruction n words ahead; JUMP(t): to instruction t. This is all of dispatch:
+ * load the next handler and its first operand word (pc[1].u, passed as w0) with one ldp, then an
+ * indirect branch to the handler. */
 #define NEXT(n)                                                                                              \
     do {                                                                                                     \
         pc += (n);                                                                                           \
@@ -324,10 +349,10 @@ union W {
 
 /* A function: where its bytecode is, its translation, and what the pre-pass learned about its locals. */
 typedef struct {
-    const W *entry; /* translated code */
-    uint32_t nparams, nlocals, nresults, canon;
-    const uint8_t *code, *end;
-    uint32_t type, slots, entry_idx;
+    const W *entry;                             /* translated code */
+    uint32_t nparams, nlocals, nresults, canon; /* nlocals counts the parameters; canon: see CANON */
+    const uint8_t *code, *end;                  /* its body's bytecode */
+    uint32_t type, slots, entry_idx;            /* slots: frame size; entry_idx: entry as a code index */
     uint32_t zlo, zhi; /* the locals that need zeroing at entry (not parameters, not block-local) */
     uint8_t *lk;       /* each local's kind: 0 integer, 1 f32, 2 f64 */
     int32_t pin[6];    /* the pinned locals (f64 p, q, f32 p, q, integer p, q), -1: none */
@@ -348,25 +373,26 @@ typedef struct {
             Module state is a pile of globals. One interpreter, one module, no apologies:
         </p>
 <pre><code class="language-c">/* ---- module state ---- */
-static uint8_t *MOD;
+static uint8_t *MOD; /* the module's bytes */
 static size_t MODLEN;
-static Func *FN;
+static Func *FN; /* the functions, by index */
 static uint32_t NFN;
-static uint32_t (*TYPES)[2];
-static uint32_t NTYPES, *CANON;
-static uint8_t **TPK; /* TPK: each type's parameter kinds */
-static V G[4096];
+static uint32_t (*TYPES)[2];    /* per function type: its parameter and result counts */
+static uint32_t NTYPES, *CANON; /* CANON: per type, the first identical type (what call_indirect compares) */
+static uint8_t **TPK;           /* TPK: each type's parameter kinds */
+static V G[4096];               /* the globals */
 static uint32_t NG;
 static uint8_t GT[4096]; /* GT: 0 integer, 1 f32, 2 f64 */
 static uint8_t *TRT;     /* per type: its first result's kind (as GT) */
-static int32_t *TAB;
+static int32_t *TAB;     /* table 0: a function index per element, -1 for none */
 static uint32_t TABN, TABMAX;
-static const Func **TABF;
-static Func NOFUNC, OOBFUNC;
+static const Func **TABF;    /* the table as Func pointers, what call_indirect reads (see main) */
+static Func NOFUNC, OOBFUNC; /* stand-ins for an empty element and an index past the table */
 static char *TABF_END;
-static uint8_t *MEMBASE;
-static uint32_t MEMPAGES, MEMMAX;
+static uint8_t *MEMBASE;          /* linear memory: the start of an 8 GiB reservation (mem_grow) */
+static uint32_t MEMPAGES, MEMMAX; /* its size and its maximum, in 64 KiB pages */
 
+/* A data segment: its bytes, and whether it's gone (data.drop, or an active one once copied in). */
 typedef struct {
     const uint8_t *p;
     uint32_t n;
@@ -375,6 +401,8 @@ typedef struct {
 
 static Seg *DATA;
 static uint32_t NDATA;
+/* The value stack (every frame's slots) and the return stack. Each ends in an unmapped guard region,
+ * so a call never checks for overflow: running off the end faults, and on_segv reports it. */
 static V *STACK, *STACK_END;
 static Frame *RSTACK, *RSTACK_END;
 #define STACK_GUARD ((size_t)16 &lt;&lt; 20)
@@ -391,10 +419,16 @@ static Frame *RSTACK, *RSTACK_END;
             <b>AArch64:</b> <code>brk #n</code> is a breakpoint instruction that raises <code>SIGTRAP</code>; one 4-byte instruction on a path that's
             never taken costs nothing but its space.
         </p>
-<pre><code class="language-c">/* ---- traps ---- */
+<pre><code class="language-c">/* ---- traps ----
+ * Nothing on the fast path checks for a trap it can get the hardware to catch. Out-of-bounds memory
+ * accesses, table indexes past the end and stack overflow aren't checked at all: they land in
+ * unmapped guard regions, and on_segv tells which from the faulting address. The checks that remain
+ * (division by zero, a bad conversion, unreachable) call trap(), a single brk instruction; on_sigtrap
+ * catches it. Either way, a long jump back to run() ends the program with the trap's message. */
 static sigjmp_buf TRAPJB;
 static const char *TRAPMSG;
 
+/* Inlined into handlers, so it must be tiny: store the message, then brk. */
 static inline __attribute__((always_inline, noreturn)) void trap(const char *m) {
     TRAPMSG = m;
     __builtin_debugtrap();
@@ -408,6 +442,8 @@ static void on_sigtrap(int sig, siginfo_t *si, void *uc) {
     siglongjmp(TRAPJB, 1);
 }
 
+/* A fault in one of the guard regions is a Wasm trap. Anything else is a real crash: the default
+ * action is restored, and the fault repeats, fatally, when this returns. */
 static void on_segv(int sig, siginfo_t *si, void *uc) {
     (void)sig;
     (void)uc;
@@ -462,6 +498,7 @@ static uint64_t leb(const uint8_t **pp, int sign) {
     return r;
 }
 
+/* rdu, rds: an unsigned or signed LEB128 at *p, moving p past it. */
 static uint32_t rdu(const uint8_t **p) {
     return (uint32_t)leb(p, 0);
 }
@@ -540,7 +577,9 @@ static inline V FB64(double d) {
             out-of-range float, where <code>fcvtzs</code> saturates. Each mismatch is a few lines below.
         </p>
 <pre><code class="language-c">/* Wasm semantics that C does not give for free: rotates, division that traps, min/max that
- * propagate NaN and order -0 below +0, and float-to-integer conversions that trap out of range. */
+ * propagate NaN and order -0 below +0, and float-to-integer conversions that trap out of range.
+ * Where C leaves a case undefined, Wasm defines it: INT_MIN / -1 traps, INT_MIN % -1 is 0, and
+ * shift and rotate counts wrap. */
 static inline uint32_t rotl32(uint32_t a, uint32_t b) {
     b &amp;= 31;
     return (a &lt;&lt; b) | (a &gt;&gt; ((32 - b) &amp; 31));
@@ -607,6 +646,7 @@ static inline V rem_u64(V x, V y) {
     return x % y;
 }
 
+/* a + b: a NaN result when either is NaN. a == b: equal, or -0 and +0, told apart by sign. */
 static inline float fmin32(float a, float b) {
     if (a != a || b != b) return a + b;
     if (a == b) return __builtin_signbit(a) ? a : b;
@@ -631,6 +671,8 @@ static inline double fmax64(double a, double b) {
     return a &gt; b ? a : b;
 }
 
+/* NaN fails every comparison, so it's tested first; the bounds are where the range ends, exact
+ * as doubles. f32 inputs are widened to double first, exactly. */
 static inline V trunc_i32_s(double d) {
     if (d != d) trap("invalid conversion to integer");
     if (!(d &gt; -2147483649.0 &amp;&amp; d &lt; 2147483648.0)) trap("integer overflow");
@@ -668,7 +710,9 @@ static inline V trunc_i64_u(double d) {
             address space costs nothing until pages are touched; it's only page tables.
         </p>
 <pre><code class="language-c">/* memory.grow: opens n more 64 KiB pages of the 8 GiB reservation; returns the old size in
- * pages, or -1 past the maximum. */
+ * pages, or -1 past the maximum. The reservation covers every address an access can form (a 32-bit
+ * address plus a 32-bit offset), and pages past the current size stay inaccessible, so an access
+ * needs no bounds check: out of bounds, it faults. */
 static uint32_t mem_grow(uint32_t n) {
     uint32_t old = MEMPAGES;
     if ((uint64_t)old + n &gt; MEMMAX) return (uint32_t)-1;
@@ -678,7 +722,9 @@ static uint32_t mem_grow(uint32_t n) {
     return old;
 }
 
-#define SL(i) (*(V *)((char *)fp + (i))) /* a slot by its byte offset */
+/* SL(i): a slot by its byte offset (generated handlers get slot numbers already times 8: scale_slots).
+ * ADDR(a, off): where Wasm address a plus a memarg offset is, with no bounds check (see mem_grow). */
+#define SL(i) (*(V *)((char *)fp + (i)))
 #define ADDR(a, off)                                                                                         \
     ((mem + (uint64_t)(off)) +                                                                               \
      (uint64_t)(uint32_t)(a)) /* (mem + off is ready early: the operand word arrives with the handler) */
@@ -707,7 +753,10 @@ H(h_trap) {
     trap("unreachable");
 }
 
-/* memory.init: copies from a passive data segment. */
+/* The bulk memory operations check their whole range up front: out of bounds, Wasm requires a trap
+ * before anything is written. Fields: F1 the destination, F2 the source (or value), F3 the length.
+ *
+ * memory.init: copies from a passive data segment, whose index is the next word. */
 H(h_minit) {
     uint64_t w = pc[1].u;
     uint32_t seg = (uint32_t)pc[2].u;
@@ -751,6 +800,7 @@ H(h_mfill) {
             Loading. Constant expressions initialize globals and segments:
         </p>
 <pre><code class="language-c">/* ---- loading ---- */
+/* Exits on a module wint can't load or run (a trap, by contrast, is the program's own error). */
 __attribute__((noreturn)) static void die(const char *m) {
     fprintf(stderr, "wint: %s\n", m);
     exit(2);
@@ -767,7 +817,8 @@ static uint8_t vkind(uint8_t t) {
     return t == 0x7d ? 1 : t == 0x7c ? 2 : 0;
 }
 
-/* Evaluates a constant expression: a global's or a segment's initializer. */
+/* Evaluates a constant expression: a global's or a segment's initializer. Supported: the four
+ * consts, global.get, ref.null (-1: no function) and ref.func (the function's index). */
 static V const_expr(const uint8_t **pp) {
     V v = 0;
     const uint8_t *p = *pp;
@@ -810,7 +861,10 @@ static void *map_or_die(size_t n, int prot) {
     return p;
 }
 
-/* Reads a module, then translates and fuses its code. */
+/* Reads a module, then translates and fuses its code. Only what these programs use: no imports, at
+ * most one memory, table 0. After the sections: every function is analyzed, then translated, and the
+ * code finished: handler ids become handlers, slot numbers byte offsets, windows superinstructions,
+ * operand words get their lanes, and targets become pointers. */
 static void load(const char *path) {
     FILE *fh = fopen(path, "rb");
     if (!fh) die("cannot open file");
@@ -1015,8 +1069,9 @@ static int32_t start_func(void) {
     return -1;
 }
 
-/* Runs function fi: a trampoline calls it (h_call) and halts when it returns (h_halt).
- * Returns 1 if it trapped. */
+/* Runs function fi: a trampoline calls it (h_call), and its return lands on h_halt, which returns,
+ * ending the chain of tail calls back here. A trap long-jumps to the sigsetjmp instead. Returns 1
+ * if it trapped. */
 static int run(uint32_t fi) {
     static W tramp[5];
     tramp[0].h = h_call;
@@ -1055,6 +1110,7 @@ static int run(uint32_t fi) {
     const char *file = argv[ai], *entry = ai + 1 &lt; argc ? argv[ai + 1] : "_start";
     struct sigaction sa = { 0 };
 
+    /* faults in the guard regions and brk become Wasm traps */
     sa.sa_sigaction = on_segv;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigaction(SIGSEGV, &amp;sa, NULL);
@@ -1080,7 +1136,10 @@ static int run(uint32_t fi) {
     clock_gettime(CLOCK_MONOTONIC, &amp;t0);
     load(file);
 
-    /* the table as functions, then a guard region to index 2^32: an index past it faults */
+    /* The table as Func pointers. call_indirect reads TABF[i] with no bounds check: entries past the
+     * table, up to a page boundary, are OOBFUNC, and after them the reservation stays inaccessible up
+     * to index 2^32, so any 32-bit index finds a Func or faults. Empty elements are NOFUNC; both have
+     * a canonical type no call expects, so the type check catches them. */
     NOFUNC.canon = UINT32_MAX;
     OOBFUNC.canon = UINT32_MAX;
     {
@@ -1195,33 +1254,39 @@ r_i32_ne_rst    a=r  b=l2  -> loop start    (the accumulator, a slot, branch if 
             Handlers read the operand word as two 32-bit halves (one <code>ldp</code>), so a field alone in its half is usable as an
             index with no masking:
         </p>
-<pre><code class="language-c">/* The four 16-bit fields of an operand word, in canonical lanes (F0: the destination). */
+<pre><code class="language-c">/* An operand word packs four 16-bit fields, F0 to F3, low bits first. The translator writes them
+ * in this canonical order: F0 the destination slot (a store's address), F1 and F2 the sources. */
 #define F0(w) ((uint32_t)(w) &amp; 0xffff)
 #define F1(w) ((uint32_t)((w) &gt;&gt; 16) &amp; 0xffff)
 #define F2(w) ((uint32_t)((w) &gt;&gt; 32) &amp; 0xffff)
 #define F3(w) ((uint32_t)((w) &gt;&gt; 48))
-/* an operand word's 32-bit halves loaded as such (one ldp): w_lo, w_hi in the handler's block */
+/* Reads an operand word as its two 32-bit halves, w_lo and w_hi. clang loads both with one ldp,
+ * and a field alone in the low half is then an index as it is: no masking. */
 #define HALVES(lo, hi, x)                                                                                    \
     do {                                                                                                     \
         memcpy(&amp;lo, (const char *)&amp;(x), 4);                                                                  \
         memcpy(&amp;hi, (const char *)&amp;(x) + 4, 4);                                                              \
     } while (0)
-/* Field reads in a handler's own lane layout (see relane_code), from the word's halves w_lo, w_hi. */
+/* Field reads once the loader has rearranged the operand word for its handler (relane_code): FH0 to
+ * FH3 from the halves, and LO32 or HI32 for a field with a half to itself (or a 32-bit immediate in
+ * the high half). */
 #define FH0(w)  (w_lo &amp; 0xffff)
 #define FH1(w)  (w_lo &gt;&gt; 16)
 #define FH2(w)  (w_hi &amp; 0xffff)
 #define FH3(w)  (w_hi &gt;&gt; 16)
 #define LO32(w) (w_lo)
 #define HI32(w) (w_hi)
-</code></pre>
+
+/* The counting build (wint_count, -DCOUNT): how often each instruction runs, indexed by code word. */</code></pre>
         <p>
             The generator knows exactly which fields each handler reads, so it gives each handler a <i>lane layout</i> that puts each field it reads alone in a
             32-bit half when it can. Once the code is final, the loader shuffles every operand word into its handler's layout. And since a
             slot is 8 bytes, the loader also multiplies every slot field by 8 up front, so a handler adds the field straight to the frame pointer:
         </p>
-<pre><code class="language-c">/* Generated handlers address a slot field as a byte offset (no shift for a 32-bit slot read); the
- * translator writes slot indices, scaled here per handler before fusion (a pinned read by its slot
- * form's fields too: inside superinstructions and loops it runs as that) */
+<pre><code class="language-c">/* Generated handlers take a slot field as a byte offset, so a slot read needs no shift. The
+ * translator writes slot numbers; here they're multiplied by 8, the fields each handler reads as
+ * slots (a pinned read's slot form's fields too: inside superinstructions and loops it runs as
+ * that). */
 static void scale_slots(void) {
     for (size_t c = 0; c &lt; NCODE; c++) {
         if (!(ISTART[c] &amp; 1)) continue;
@@ -1235,10 +1300,10 @@ static void scale_slots(void) {
     }
 }
 
-/* Lanes: each instruction's first operand word, rearranged for its base handler once fusion is done,
- * so a field read alone in a 32-bit half needs no mask (the low half indexes as it is) and lanes a
- * handler does not read are zero. inv: back to canonical (the counting build's dumps after the run;
- * unread lanes come back zero). */
+/* Lanes: each instruction's first operand word, rearranged for its base handler once fusion is done.
+ * A field alone in a 32-bit half needs no mask: the low half is an index as it is (an address mode
+ * zero-extends it for free), the high half one shift. Lanes a handler doesn't read become zero.
+ * inv: back to canonical, for the counting build's dumps after the run (unread lanes stay zero). */
 static void relane_code(int inv) {
     for (size_t i = 0; i &lt; NCODE; i++) {
         if (!(ISTART[i] &amp; 1) || !BH[i]) continue;
@@ -1303,7 +1368,8 @@ Immediates: u32 (LEB), s32, s64, raw4, raw8 (little-endian bytes), memarg (align
 OPS = []
 
 
-# Adds an opcode to the table.
+# Adds an opcode to the table. For example op('i32.eqz', 0x45, [], 1, 1, '$r = (uint32_t)$0 == 0;')
+# pops one value and pushes one; gen_rir.py replaces $0 with wherever the operand is, per variant.
 def op(name, code, imms, pops, pushes, body):
     OPS.append((name, code, imms, pops, pushes, body))
 
@@ -1338,6 +1404,8 @@ LOADS = [
     ('i64.load32_u', 0x35, 'uint32_t', 'uint64_t'),
 ]
 for n, c, mt, rt in LOADS:
+    # a signed narrow value sign-extends through int64_t (int32_t for an i32 result), an unsigned one
+    # zero-extends
     conv = f'({rt})(int64_t)v' if mt.startswith('int') else f'({rt})v'
     if rt == 'uint32_t' and mt.startswith('int'):
         conv = '(uint32_t)(int32_t)v'
@@ -1592,27 +1660,34 @@ def subst(body, ins, res, imms):
             and destinations, about 4,850 of them. It starts with some opcode sets, including which comparisons can swap their operands:
         </p>
 <pre><code class="language-python">#!/usr/bin/env python3
-"""Generates wint_ops.inc: register-form handlers for every straight-line Wasm opcode
-(from ops.py's table) in every operand-source and
-destination variant, their compare-and-branch fusions, the control handlers, the
-superinstructions, variants and loop handlers of a library (library.py), and the translator's
-and loader's tables; next to OUT, wint_regs.h and the link order (wint_order.txt).
+"""Generates wint_ops.inc, the interpreter's handlers and tables, from ops.py's opcode table and a
+library (library.py's output). It holds:
+  - a register-form handler for every straight-line Wasm opcode, in each combination of operand
+    sources and destination worth having, compare-and-branch forms included;
+  - the control handlers: branches, calls, returns, moves, constants, pinned-register reloads;
+  - the library's superinstructions, their variants and its loop handlers;
+  - the tables the translator and the loader read (HT, HV, TR_*, KEY_*, FORM_*).
+Next to OUT it also writes wint_regs.h (the registers every handler passes along) and
+wint_order.txt (the link order, hottest handlers first).
 
     python3 gen_rir.py OUT.inc [LIB]
 
-Instruction layout: word 0 is the handler, word 1 packs 16-bit slot fields
-F0 (bits 0-15, the destination; a store's address), F1 (16-31), F2 (32-47), F3 (48-63),
-or a 32-bit OFF (bits 32-63, a memarg offset); word 2 holds an immediate if there is one,
-and the last word a branch target if there is one.
+An instruction is a few words: word 0 the handler; word 1 the operand word, four 16-bit slot fields
+F0 (bits 0-15: the destination, or a store's address), F1 (16-31), F2 (32-47) and F3 (48-63),
+whose high half can instead hold a 32-bit memarg offset or a packed 32-bit immediate (HI); then a
+word for an immediate that isn't packed; and last a branch target, if there is one.
 
-Sources: s a frame slot, i the immediate, r the accumulator of the value's type (r for
-integers, fd for f64, fs for f32: the previous instruction's result). Destinations: s a slot
-(F0), r the accumulator, t/f a branch taken when the result is nonzero/zero.
+Operand sources, a letter each: s a frame slot; i an immediate; r the accumulator of the value's
+kind (the previous instruction's result: r for integers, fs for f32, fd for f64); b the result
+before that; p, q a pinned local's register. Destinations: s a slot (F0); r the accumulator only;
+t, f a branch taken when the result is nonzero, zero; p, q a pinned local (its slot and register).
+A handler is named r_OP_SOURCESDEST: r_i32_add_srs adds a slot and the accumulator into a slot.
 
-Every handler is a fragment (its code at word offset o, its length, whether it always
-transfers control). A base handler is its fragment and a dispatch; a superinstruction (a key
-of the library: base handler names) is its components' fragments in a row, each reading its
-own operand words where the translator put them, then one dispatch.
+Handlers are built from fragments. A fragment is one instruction's code, given the word offset it
+starts at, with its length and whether it always transfers control. A base handler is one fragment
+and a dispatch; a superinstruction (a key of the library: base handler names) is its components'
+fragments in a row, each reading its own operand words where the translator put them, then one
+dispatch.
 """
 
 import itertools
@@ -1733,7 +1808,9 @@ def frag(name, nw, term, code):
 
 
 # A fragment's code is C with markers for everything that depends on how the handler binds its
-# slots and operand words; a binding (base, partition variant, loop) renders them:
+# slots and operand words. The same fragment is rendered three ways: in a base handler or
+# superinstruction a slot is a frame access; in a variant a slot read once becomes a C variable; in
+# a loop handler every slot is a variable for the whole loop. A binding renders the markers:
 #   R w j / RF w j       read slot field j of word w (w: the first operand word, w2: the second) as V (RF: an f32 slot)
 #   W w j|v / WF w j|v   write V value v to the slot (WF: as f32)
 #   F w j                the field itself (an index, not a slot access)
@@ -1877,8 +1954,9 @@ def packs(o):
     return sig(o)[0][0] in ('i32', 'f32')
 
 
-# Makes the fragment for op o with sources srcs (one letter per input) and destination dst.
-# A variant that needs a register its kind does not have is skipped.
+# Makes the fragment for op o with sources srcs (one letter per input) and destination dst, e.g.
+# emit(i32.add, 'sr', 's') for r_i32_add_srs. A variant that needs a register its kind does not have
+# is skipped.
 def emit(o, srcs, dst, term=False):
     name, code, imms, pops, pushes, body = o
     ins_t, out_t = sig(o)
@@ -1956,8 +2034,10 @@ def emit(o, srcs, dst, term=False):
             <code>build_base</code> decides which combinations exist. Not every pair of sources is generated: the binary would explode, and the
             translator falls back to slots when a combination is missing.
         </p>
-<pre><code class="language-python"># Every base handler: each op in the operand forms worth having, then the control,
-# move, pin, call and return fragments. Returns each opcode's kind for the translator.
+<pre><code class="language-python"># Every base handler: each op in the operand forms worth having, then the control, move, pin, call
+# and return fragments. Not every combination is generated: the forms here are the ones the
+# translator produces often enough to be worth a handler; any other falls back to slot reads
+# (emit_op in wint.c). Returns each opcode's kind for the translator.
 def build_base():
     kind = ['0'] * 256
     for o in OPS:
@@ -2127,9 +2207,10 @@ def build_base():
             f'{{ {D(o + 1)} uint32_t i = (uint32_t){R(1)}, n = {HI}; if (i &gt; n) i = n; JUMP(pc[{o + 2} + i].p); }}'
         ),
     )
-    # A call: the callee's frame starts at its first argument (slot delta of the caller's frame);
-    # 8 slots past its parameters are zeroed with no branch (past its locals is scratch), and a
-    # callee with more locals zeroes the rest at its entry.
+    # A call: the callee's frame starts at its first argument (slot delta of the caller's frame), so
+    # arguments are never copied. 8 slots past its parameters are zeroed with no branch (past its
+    # locals is scratch), and a callee with more locals zeroes the rest at its entry. The caller's
+    # return point goes to lpc, lfp; the entry they held is pushed on the return stack.
     frag(
         'h_call',
         3,
@@ -2541,7 +2622,10 @@ if __name__ == '__main__':
         <p>
             <b>The translator.</b> Back to <code>wint.c</code>. Translation is one forward pass per function, writing straight into the code array:
         </p>
-<pre><code class="language-c">/* ---- translation ---- */
+<pre><code class="language-c">/* ---- translation ----
+ * The code of every function goes into one array of words. Until it stops growing (and moving),
+ * branch targets are code indices and call targets function indices; RELOC and FRELOC remember
+ * where they are, to become pointers at the end of load(). */
 static W *CODE;
 static size_t NCODE, CCODE;
 static size_t *RELOC, NRELOC, CRELOC;    /* words holding a code index, to become a pointer */
@@ -2580,8 +2664,10 @@ static void freloc(size_t at) {
             just push a reference that the next operation reads directly. Copy propagation, at load time, for free.
             The translator also remembers the last instruction it emitted, so it can rewrite it when the next Wasm instruction shows something better.
         </p>
-<pre><code class="language-c">/* Stack entries at translation: a value in its home slot (the slot of its stack height), a
- * local's slot (local.get, not copied), or a constant. */
+<pre><code class="language-c">/* The translator keeps an abstract copy of the Wasm operand stack. Each entry says where its value
+ * is: E_HOME, computed into its home slot (the slot for its stack height); E_LOCAL, still in a local
+ * (local.get emitted nothing); or E_CONST, a constant (also nothing emitted). A constant is stored
+ * to a slot only when an instruction has no immediate form for it (slot()). */
 enum { E_HOME, E_LOCAL, E_CONST };
 
 typedef struct {
@@ -2590,13 +2676,17 @@ typedef struct {
     V v;
 } SE;
 
+/* the abstract stack and its height; NL: the function's locals (home slots come after them);
+ * MAXSLOT: the frame's size so far */
 static SE ST[1 &lt;&lt; 16];
 static int SH;
 static uint32_t NL, MAXSLOT;
 #define HOME(i) (NL + (uint32_t)(i))
-/* The last instruction emitted, for patching: LK 1 its F0 is a destination that may be
- * retargeted; LK 2 also a generated op (opcode LOP, sources LV = srcA * 6 + srcB) whose
- * result may go to the accumulator instead, or (a compare) become a branch. Labels clear it. */
+/* Peephole state: the instruction just emitted can still be rewritten by the next one. LI is where
+ * it starts, and LK says what can change: 0 nothing; 1 its destination (F0), which a local.set can
+ * retarget; 2 also its handler: a generated op (opcode LOP, sources LV = srcA * 6 + srcB) whose
+ * result can go to the accumulator only, or, a compare, that can become a compare-and-branch. A
+ * label clears it: code can arrive there from elsewhere. */
 static size_t LI;
 static int LK, LV;
 static uint8_t LOP;
@@ -2608,8 +2698,10 @@ static inline uint32_t chk(uint32_t s) {
     return s;
 }
 
+/* Per code word: bit 0, an instruction starts there; bit 1, a branch lands there. Fusion needs both:
+ * windows hold whole instructions, and a branch target starts a new window. */
 static uint8_t *ISTART;
-static size_t CISTART; /* per code word: 1 an instruction starts there (2: and a branch lands there) */
+static size_t CISTART;
 </code></pre>
         <p>
             <b>The registers.</b> Passing every value through a slot is the main cost left in a register-form interpreter: one handler stores,
@@ -2628,9 +2720,10 @@ static size_t CISTART; /* per code word: 1 an instruction starts there (2: and a
         <p>
             Each can be switched off per kind at run time, for measuring:
         </p>
-<pre><code class="language-c">/* Register kinds: 0 integer, 1 f32, 2 f64 (3: none, as TR_RK/TR_IK say for an operation without
- * a result or input). Which treatments each kind has (bit k), as generated (WINT_REGS); the
- * translator only uses those still on after WINT_REGS_OFF (same syntax). */
+<pre><code class="language-c">/* Register kinds: 0 integer (i32 and i64 share registers), 1 f32, 2 f64; 3 none, as TR_RK and
+ * TR_IK say for an operation without a result or an input. A kind's treatments (gen_rir.py's
+ * KINDS: acc, prev, mirror, retacc, pin) are compiled in or not, REG_* with bit k for kind k; the
+ * R* copies are what this run uses, after WINT_REGS_OFF. */
 enum { RK_INT, RK_F32, RK_F64, RK_NONE };
 
 static unsigned RACC = REG_ACC, RPREV = REG_PREV, RMIRROR = REG_MIRROR, RRETACC = REG_RETACC, RPIN = REG_PIN;
@@ -2664,10 +2757,11 @@ static void regs_off(const char *spec) {
     RRETACC &amp;= RACC;
 }
 
-/* A result written to a slot is also left in its kind's accumulator: AS[kind] is the slot whose
- * value the accumulator holds, or -1, and ASLI the instruction that put it there; ASB[kind] the
- * slot the before-last register holds. With mirror, a later read of the slot reads the register
- * (source r, or b with prev). Labels and calls forget them. */
+/* What the registers hold, as far as the translator knows. A generated op that writes a slot also
+ * leaves the result in its kind's accumulator: AS[kind] is that slot (-1: none) and ASLI[kind] the
+ * instruction that wrote it; ASB[kind] is the slot whose value is in the before-last register.
+ * With mirror on, a later read of such a slot reads the register instead (source r, or b). At a
+ * label or a call nothing is known. */
 static int64_t AS[4] = { -1, -1, -1, -1 };
 static size_t ASLI[4];
 static int64_t ASB[4] = { -1, -1, -1, -1 };
@@ -2718,14 +2812,16 @@ static inline uint64_t f4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
             Pinned locals. Their slots are always kept current (a pinned write also stores the slot), so code that knows nothing about pins, like a call,
             stays correct; after a call one <code>h_pinld</code> reloads both registers.
         </p>
-<pre><code class="language-c">/* Pinned locals of the function being translated: PINK[x] 1 (p) or 2 (q), 0: not pinned. */
+<pre><code class="language-c">/* Pinned locals of the function being translated: PINK[x] is 1 for register p, 2 for q, 0 if x is
+ * not pinned. A pinned local's slot is kept current too, so it can always be read from either. */
 static uint8_t *PINK;
 static uint32_t CPINK;
 static const Func *CURF;
 static int NPINNED;
 
-/* the pinned registers from their (always current) slots: h_pinld's fields in pin order, generated
- * kinds only */
+/* Reloads every pinned register from its slot (one h_pinld): at the function's entry and after each
+ * call, since every function uses the same registers. Fields in pin order (f64 p, q, f32 p, q,
+ * integer p, q), for the kinds that have pins. */
 static void pin_reload(void) {
     if (!NPINNED) return;
     uint32_t v[6] = { 0 };
@@ -2736,8 +2832,8 @@ static void pin_reload(void) {
     if (n &gt; 4) put(f4(v[4], v[5], 0, 0));
 }
 
-static uint16_t
-pin_mov(uint32_t d, int from) { /* into pinned local d: from 0 a slot, 1 the accumulator, 2 an immediate */
+/* The handler that writes pinned local d: from 0 a slot, 1 the accumulator, 2 an immediate. */
+static uint16_t pin_mov(uint32_t d, int from) {
     return PIN_MOV[CURF-&gt;lk[d]][PINK[d] - 1][from];
 }
 
@@ -2760,7 +2856,8 @@ static inline int pinned(uint32_t x) {
             Moves come from the accumulator when it holds the source. And here's the second rewrite trick: <code>local.set x</code> right after an
             operation doesn't emit a move, it changes that operation's destination to <code>x</code>.
         </p>
-<pre><code class="language-c">/* a slot copy, from the accumulator when it holds the source */
+<pre><code class="language-c">/* Copies slot s to slot d: from the accumulator when it holds s's value (no load), and into a
+ * pinned local's register as well as its slot. */
 static void emit_mov(uint32_t d, uint32_t s) {
     if (pinned(d)) {
         int k = CURF-&gt;lk[d];
@@ -2778,7 +2875,9 @@ static void emit_mov(uint32_t d, uint32_t s) {
     ins(h, f4(d, s, 0, 0), 1);
 }
 
-/* the last instruction's destination becomes local x */
+/* Retargets the last instruction to write local x instead of its home slot: how `i32.add;
+ * local.set x` becomes one instruction. The register bookkeeping follows it. A pinned x also needs
+ * its register written: by the op's pinned-destination variant if it has one, else by a reload. */
 static void patch_dst(uint32_t x) {
     uint32_t old = F0(CODE[LI + 1].u);
     CODE[LI + 1].u = (CODE[LI + 1].u &amp; ~(uint64_t)0xffff) | x;
@@ -2810,6 +2909,8 @@ static void push_home(void) {
     push(E_HOME, HOME(SH), 0);
 }
 
+/* Makes entry i a value in its home slot, emitting the copy (a local) or the store (a constant)
+ * that it had been saving. */
 static void materialize(int i) {
     SE *e = &amp;ST[i];
     if (e-&gt;k == E_LOCAL) emit_mov(HOME(i), e-&gt;s);
@@ -2837,9 +2938,10 @@ static uint32_t slot(int i) {
             translator never needs a control-flow graph. Block types can also carry values, <code>(block (result i32) ...)</code>, which is the
             "branch carrying values".
         </p>
-<pre><code class="language-c">/* A block, loop, if or the function body during translation: where its values start on the
- * stack, its parameter and result counts, its label (a loop's start), the forward branches
- * waiting for its end, and an if's branch to its else. */
+<pre><code class="language-c">/* A block, loop, if or the function body during translation: kind; base, the stack height where
+ * its values start; np and nr, its parameter and result counts; entry_dead, entered from
+ * unreachable code; label, a loop's start (a code index); pend, the forward branches waiting for its
+ * end; else_pos, an if's branch to its else (-1 none, -2 none needed: a constant condition). */
 typedef struct {
     int kind, base, np, nr, entry_dead;
     size_t label;
@@ -2862,7 +2964,9 @@ static void pend_add(Ctl *c, size_t at) {
     c-&gt;pend[c-&gt;npend++] = at;
 }
 
-static void target(Ctl *t) { /* the next word is a branch to t */
+/* Appends a branch-target word for t. A loop's start is already known (the branch goes backward); a
+ * block's end is not, so the word waits in t's list and is filled in at the end. */
+static void target(Ctl *t) {
     if (t-&gt;kind == C_LOOP) {
         reloc(NCODE);
         put(t-&gt;label);
@@ -2877,7 +2981,8 @@ static int arity(const Ctl *t) {
     return t-&gt;kind == C_LOOP ? t-&gt;np : t-&gt;nr;
 }
 
-/* Does a branch to a target whose values start at `base` need to move the top values there? */
+/* Values a branch carries must be in the target's home slots, where the code after the target reads
+ * them. Does a branch to a target whose values start at `base` need to move the top values there? */
 static int needs_moves(int ar, int base) {
     for (int i = 0; i &lt; ar; i++) {
         SE *e = &amp;ST[SH - ar + i];
@@ -2903,8 +3008,9 @@ static void move_top_to(int ar, int base) {
 static uint32_t NRES, RT; /* the current function's results, the first one's kind */
 static void emit_op(uint8_t op, SE a, SE *b, uint64_t w);
 
-/* return: no result; one (a generated op that also leaves it in its accumulator); or several,
- * copied down to the start of the frame. */
+/* return. No result: h_ret0. One: the generated ret1 pseudo-op (0xe6 + kind), which takes the value
+ * from any source and also leaves it in the accumulator, where the caller reads it (retacc).
+ * Several: copied down to the start of the frame, which is the caller's home slots (h_retn). */
 static void emit_return(void) {
     if (NRES == 0) ins(HID_h_ret0, 0, 0);
     else if (NRES == 1) {
@@ -2925,7 +3031,7 @@ static void br_to(Ctl *t) {
     }
     move_top_to(arity(t), t-&gt;base);
     ins(HID_h_br, 0, 0);
-    NCODE--;
+    NCODE--; /* (h_br's operand word is its target: target() writes it) */
     target(t);
     LK = 0;
 }
@@ -2945,8 +3051,10 @@ static int is_last(SE c) {
     return c.k == E_HOME &amp;&amp; LK == 2 &amp;&amp; F0(CODE[LI + 1].u) == c.s;
 }
 
-/* source of an operand: 0 its slot, 1 the immediate, 2 the accumulator (the last result), 3 the
- * accumulator (it holds the slot's value) */
+/* Where an operand comes from: 0 its slot; 1 the immediate; 2 the accumulator, because it's the result
+ * just computed (that instruction then writes only the accumulator); 3 the accumulator, because it
+ * holds the slot's value (mirror). src_of_k adds 4 and 5, the pinned registers p and q, and 6, the
+ * result before last. */
 static int src_of(SE c) {
     return c.k == E_CONST ? 1 : is_last(c) &amp;&amp; HV[LOP][LV][1] &amp;&amp; ON(RACC, TR_RK[LOP]) ? 2 : 0;
 }
@@ -2966,14 +3074,18 @@ static int src_of_k(SE c, int kind) {
             and update the mirrors.
         </p>
 <pre><code class="language-c">
-/* Emits generated op `op` with sources a, b (b NULL: one operand) and destination slot d (or
- * a store's fields), the accumulator taking a last result when the variant exists. */
+/* Emits generated op `op` with sources a, b (b NULL: one operand) and operand word w (destination and
+ * source slots, or a store's fields). It picks the handler variant for where each operand is (HV),
+ * reading from the slot instead when that variant wasn't generated; then records what the
+ * accumulator now holds. */
 static void emit_op(uint8_t op, SE a, SE *b, uint64_t w) {
     int ma = src_of_k(a, TR_IK[op][0]), mb = b ? src_of_k(*b, TR_IK[op][1]) : 0;
     if (ma == 2 &amp;&amp; mb == 3) mb = 0; /* (one accumulator) */
     if (mb == 2 &amp;&amp; ma == 3) ma = 0;
     int sa = ma == 3 ? 2 : ma &gt;= 4 ? ma - 1 : ma, sb = mb == 3 ? 2 : mb &gt;= 4 ? mb - 1 : mb; /* s i r p q b */
     uint16_t h = HV[op][sa * 6 + sb][0];
+    /* No such variant: read from the slot instead, giving up a pinned register first, then the
+     * accumulator. Each value is in its slot too (the last instruction hasn't been rewritten yet). */
     if (!h &amp;&amp; sa &gt;= 3) {
         sa = 0;
         ma = 0;
@@ -3001,7 +3113,9 @@ static void emit_op(uint8_t op, SE a, SE *b, uint64_t w) {
         if (k &lt; RK_NONE &amp;&amp; ASLI[k] == LI) AS[k] = -1;
     }
     int mem = TR_KIND[op] == K_LOAD || TR_KIND[op] == K_STORE; /* (a constant address is folded into OFF) */
-    V imm = sa == 1 &amp;&amp; !mem ? a.v : sb == 1 ? b-&gt;v : 0;
+    V imm = sa == 1 &amp;&amp; !mem ? a.v
+            : sb == 1       ? b-&gt;v
+                            : 0;               /* at most one immediate: two constants never get here */
     if (TR_PACK[op] &amp;&amp; (sa == 1 || sb == 1)) { /* the immediate in F2-F3, the slot operand in F1 */
         w = F0(w) | (uint64_t)(sa == 1 ? F2(w) : F1(w)) &lt;&lt; 16 | (uint64_t)(uint32_t)imm &lt;&lt; 32;
         ins(h, w, 2);
@@ -3011,6 +3125,7 @@ static void emit_op(uint8_t op, SE a, SE *b, uint64_t w) {
     }
     LOP = op;
     LV = sa * 6 + sb;
+    /* the result is in the accumulator now, and the accumulator's old value in the before-last register */
     int rk = TR_RK[op];
     if (rk &lt; RK_NONE &amp;&amp; TR_KIND[op] != K_STORE) {
         ASB[rk] = AS[rk];
@@ -3027,7 +3142,11 @@ static void emit_op(uint8_t op, SE a, SE *b, uint64_t w) {
             fuses a compare with the branch after it into a single operation (AArch64-Explore Vol. 1). Wasm's <code>i32.ne</code> produces a 0 or 1 that
             the next <code>br_if</code> tests; doing that literally would be a <code>cset</code>, a store, a load and a <code>cbnz</code>.
         </p>
-<pre><code class="language-c">/* A conditional branch to t when the condition (popped entry c) is `when`. */
+<pre><code class="language-c">/* A conditional branch to t when the condition (popped entry c) is `when`. In order of preference:
+ * the condition is the compare just emitted, which becomes a compare-and-branch; it's another
+ * result just emitted, which goes to the accumulator only, tested by an eqz-and-branch of the
+ * accumulator; or it's in a slot, tested by an eqz-and-branch of the slot. (Branching when c is
+ * nonzero is branching when eqz(c) is false.) A constant condition is a branch or nothing. */
 static void emit_cond(SE c, int when, Ctl *t, size_t *skip) {
     /* t NULL: a forward branch whose target word's position goes to *skip */
     if (c.k == E_CONST) {
@@ -3052,7 +3171,9 @@ static void emit_cond(SE c, int when, Ctl *t, size_t *skip) {
     }
 }
 
-static void condbr(SE c, Ctl *t) { /* br_if */
+/* br_if. When the target needs no moves, one conditional branch to it. Otherwise the moves and the
+ * branch run only when it's taken: a branch on the opposite condition skips them. */
+static void condbr(SE c, Ctl *t) {
     if (c.k == E_CONST) {
         if ((uint32_t)c.v) br_to(t);
         return;
@@ -3088,7 +3209,9 @@ static void enter_block(int np) {
         if (ST[i].k == E_LOCAL || (i &gt;= SH - np &amp;&amp; ST[i].k == E_CONST)) materialize(i);
 }
 
-/* A block type: empty, one value type, or a function type index (parameters and results). */
+/* A block type: empty (0x40); one value type (a byte with the top bits 01, or a reference type,
+ * 0x63 or 0x64, with its heap type); or else a signed LEB128 type index, for parameters and
+ * results. */
 static void blocktype(const uint8_t **p, int *np, int *nr) {
     uint8_t t = **p;
     if (t == 0x40) {
@@ -3206,7 +3329,7 @@ static int is_bb_end(uint8_t o) {
         <p>
             <b>A pre-pass.</b> Before translating a function, one walk over its bytecode answers three questions. The comment says it best:
         </p>
-<pre><code class="language-c">/* Before translating a function, one walk over its code finds:
+<pre><code class="language-c">/* Before translating a function, one walk over its bytecode finds:
  * - Block-local locals: a local that is not a parameter, is used in one basic block only and written there
  *   before it is read never carries a value across blocks. Setting one to another local's value or a
  *   constant emits nothing: reads of it read that local (or the constant) until either is written, and the
@@ -3215,7 +3338,8 @@ static int is_bb_end(uint8_t o) {
  *   The set of locals definitely written is carried forward over the structured code: a block's end gets
  *   the intersection of the states that reach it (fallthrough and branches to it; an if without else also
  *   its entry); a loop's header its entry state (every path to a back edge starts there); unreachable code
- *   reads nothing. A call zeroes 8 slots from zlo, the callee's entry the rest up to zhi.
+ *   reads nothing. Zeroing is split: the call zeroes 8 slots from zlo with straight-line stores, and
+ *   the callee's entry (h_zero) the rest up to zhi.
  * - Pinned locals: the two hottest locals of each pinned kind used in loops (uses weighted 8 per enclosing
  *   loop, at least 4), not block-local, when their uses outweigh the reloads after calls; not in a function
  *   that calls itself (a reload at every entry). By default only f64: integer and f32 pins are written
@@ -3252,6 +3376,10 @@ static uint32_t *RF0, *RFS, *RCUR, CRF0, NRFS, CRFS;
     memset(RF0, 0, (nl + 2) * 4);
     memset(HASAL, 0, nl + 1);
     NAL = 0;
+    /* Per local: lb, the basic block it's used in (UINT32_MAX: none yet, UINT32_MAX - 1: several);
+     * lw, its first reference writes it; need, a read may see it unwritten; inl, used in a loop; wt,
+     * its uses weighted by loop depth. bb: the current basic block. cw: the calls' weight; self: the
+     * function calls itself. */
     uint32_t *lb = malloc((nl + 1) * 4), bb = 0;
     uint8_t *lw = calloc(nl + 1, 1), *need = calloc(nl + 1, 1), *inl = calloc(nl + 1, 1);
     for (uint32_t i = 0; i &lt; nl; i++) lb[i] = UINT32_MAX;
@@ -3263,7 +3391,7 @@ static uint32_t *RF0, *RFS, *RCUR, CRF0, NRFS, CRFS;
     typedef struct {
         int kind, entry_dead, has_out, had_else;
         uint64_t *entry, *out;
-    } ZC; /* kind 1 block, 2 if, 3 loop */
+    } ZC; /* kind 1 block, 2 if, 3 loop; entry: S on entry; out: what S is on every path to its end */
 
     static ZC cs[4096];
     int nc = 0, maxc = 0, dead = 0;
@@ -3303,8 +3431,8 @@ static uint32_t *RF0, *RFS, *RCUR, CRF0, NRFS, CRFS;
     for (const uint8_t *p = f-&gt;code; p &lt; f-&gt;end;) {
         const uint8_t *at = p;
         uint8_t o = *p++;
-        double w8 = (double)(1u &lt;&lt; (3 * (depth &lt; 6 ? depth : 6)));
-        if (o &gt;= 0x20 &amp;&amp; o &lt;= 0x22) {
+        double w8 = (double)(1u &lt;&lt; (3 * (depth &lt; 6 ? depth : 6))); /* 8 per enclosing loop, up to 6 */
+        if (o &gt;= 0x20 &amp;&amp; o &lt;= 0x22) {                              /* local.get, set, tee */
             const uint8_t *q = p;
             uint32_t x = rdu(&amp;q);
             if (lb[x] == UINT32_MAX) {
@@ -3325,13 +3453,13 @@ static uint32_t *RF0, *RFS, *RCUR, CRF0, NRFS, CRFS;
                     if (!(S[x / 64] &gt;&gt; (x % 64) &amp; 1)) need[x] = 1;
                 } else S[x / 64] |= 1ull &lt;&lt; (x % 64);
             }
-        } else if (o == 0x10 || o == 0x11) {
+        } else if (o == 0x10 || o == 0x11) { /* calls: each costs a reload of the pins */
             cw += w8;
             if (o == 0x10) {
                 const uint8_t *q = p;
                 if (&amp;FN[rdu(&amp;q)] == f) self = 1;
             }
-        } else if (!nc) {
+        } else if (!nc) { /* (past the body's end) */
         } else if (o == 0x02 || o == 0x03 || o == 0x04) {
             ZPUSH(o == 0x02 ? 1 : o == 0x03 ? 3 : 2);
         } else if (o == 0x05) {
@@ -3389,6 +3517,7 @@ static uint32_t *RF0, *RFS, *RCUR, CRF0, NRFS, CRFS;
     }
     for (uint32_t i = 0; i &lt; nref; i++) RFS[RF0[refs[2 * i] + 1]++] = refs[2 * i + 1];
     memcpy(RCUR, RF0, nl * 4);
+    /* block-local: not a parameter, used in one basic block, written there first */
     for (uint32_t i = 0; i &lt; nl; i++) BLOCAL[i] = i &gt;= f-&gt;nparams &amp;&amp; lb[i] &lt; UINT32_MAX - 1 &amp;&amp; lw[i];
     /* zeroing */
     f-&gt;zlo = nl;
@@ -3457,7 +3586,8 @@ static void alias_set(uint32_t x, SE e) {
     ALIAS[x] = e;
 }
 
-/* is local t read again (before it is written) after code offset at? */
+/* Is local t read again (before it is written) after code offset at? Each local's references are
+ * visited in code order, so RCUR only moves forward. */
 static int read_later(uint32_t t, uint32_t at) {
     uint32_t i = RCUR[t];
     while (i &lt; RF0[t + 1] &amp;&amp; (RFS[i] &gt;&gt; 1) &lt;= at) i++;
@@ -3498,7 +3628,7 @@ static void translate(Func *f) {
     chk(NL ? NL - 1 : 0);
     f-&gt;entry_idx = (uint32_t)NCODE;
     as_forget();
-    if (f-&gt;zhi &gt; f-&gt;zlo + 8) ins(HID_h_zero, f4(f-&gt;zlo + 8, f-&gt;zhi, 0, 0), 0);
+    if (f-&gt;zhi &gt; f-&gt;zlo + 8) ins(HID_h_zero, f4(f-&gt;zlo + 8, f-&gt;zhi, 0, 0), 0); /* past the call's 8 */
     CURF = f;
     if (CPINK &lt; f-&gt;nlocals + 1) {
         CPINK = f-&gt;nlocals + 1;
@@ -3539,7 +3669,7 @@ static void translate(Func *f) {
             }
             continue;
         }
-        if (NAL &amp;&amp; is_bb_end(o)) alias_reset();</code></pre>
+        if (NAL &amp;&amp; is_bb_end(o)) alias_reset(); /* (another path may reach the next block) */</code></pre>
         <p>
             Control flow. The <code>if</code> case has one subtle bit: when entering the block needs copies and the condition is a compare that
             will fuse with the branch, the copies go <i>before</i> the compare.
@@ -3569,7 +3699,8 @@ static void translate(Func *f) {
             int np, nr;
             blocktype(&amp;p, &amp;np, &amp;nr);
             SE c = ST[--SH];
-            /* copies for the block entry go before a compare that the branch fuses with */
+            /* copies for the block entry go before a compare that the branch fuses with: the compare
+             * is taken out, the copies emitted, and the compare put back after them */
             int need = 0;
             for (int i = 0; i &lt; SH; i++)
                 if (ST[i].k == E_LOCAL || (i &gt;= SH - np &amp;&amp; ST[i].k == E_CONST)) need = 1;
@@ -4283,6 +4414,8 @@ v 0.1.2.3.0.1.1 loop 0.512086</code></pre>
 
 
 def part_handler(name, comps, part):
+    # e.g. for `x = a + b; y = x * a` (classes 0 1 2 3 0 1): c1 and c2 are loaded once at the start,
+    # the add writes x's slot and c0, and the multiply reads c0 and c1 instead of loading again.
     """A superinstruction whose slot fields fall into classes (part: one per slot-field occurrence,
     as the loader computes them): a slot read once in the window is kept in a C variable, loaded at
     the start of the component that first reads it (never inside a ?: or a branch); writes go to the
@@ -4333,6 +4466,8 @@ def part_handler(name, comps, part):
 
 
 def loop_handler(name, comps, part):
+    # The C compiler then keeps the variables in registers across the loop: a whole loop with no
+    # dispatch and no frame traffic, until it exits.
     """A whole loop in one handler: each distinct slot (part: a class per slot-field occurrence) is a
     C variable, loaded at entry and stored at every exit; the last component's branch back to the
     start (a compare-and-branch or `br`) becomes `continue`, an earlier compare-and-branch exits.
@@ -4525,18 +4660,25 @@ def loop_handler(name, comps, part):
             where it is. So a branch that lands in the middle of a window just runs the original instructions from there. No correctness argument needed.
         </p>
 <pre><code class="language-c">/* ---- superinstructions ----
- * Every base handler has an id (gen_rir.py): the translator writes ids, and HT[id] tells its
- * handler, length, slot fields, lane layout, whether it ends a window or is a compare-and-branch,
- * and the id a superinstruction key names it by (a pinned read: its slot form; 0 for an instruction
- * that writes a pinned register, which no window holds: fused, the register would go stale).
- * A superinstruction replaces the handler of the first instruction of a window of consecutive
- * instructions with the same handlers as its components; their operand words stay where they are,
- * so a branch into the window runs the original instructions. Windows end at an instruction that
- * always transfers control. At each position the longest window that is a key is taken. */
-static int NOSUPER;
-static uint32_t NPATCHED, NLOOPED, NPART;
-static uint16_t *BH; /* each instruction's base handler id (0 elsewhere) */
-static int RELOCATED;
+ * A superinstruction is one handler that does the work of a run of consecutive instructions, a
+ * window, with one dispatch at the end instead of one per instruction. The library (library.py,
+ * compiled in by gen_rir.py) lists the windows worth having as keys: sequences of handler ids.
+ *
+ * Fusing a window replaces only its first instruction's handler pointer. Every instruction's operand
+ * words stay where they are, and the superinstruction reads each component's own words, so a branch
+ * into the middle of the window still finds the original instructions and runs them one at a time.
+ * Windows end at an instruction that always transfers control. At each position the longest window
+ * that is a key is taken.
+ *
+ * Every base handler has an id (gen_rir.py). The translator writes ids, and HT[id] gives the handler,
+ * its length, its slot fields, its lane layout, whether it ends a window or is a compare-and-branch,
+ * and the id keys name it by: a pinned read goes by its slot form (fused, it reads the slot, which is
+ * current), and an instruction that writes a pinned register by 0, in no window (fused, it would
+ * write the slot only, and the register would go stale). */
+static int NOSUPER;                       /* -n */
+static uint32_t NPATCHED, NLOOPED, NPART; /* fused windows, whole loops, windows that got a variant */
+static uint16_t *BH;                      /* each instruction's base handler id (0 elsewhere) */
+static int RELOCATED;                     /* branch targets are pointers now */
 </code></pre>
         <p>
             Keys are sequences of handler ids, looked up in a hash table that also knows every key's prefixes, so a window grows one instruction at
@@ -4552,7 +4694,8 @@ static inline uint16_t cls(uint16_t h) {
     return HT[h].canon;
 }
 
-/* Mixes one more handler id into a window's hash. */
+/* Mixes one more handler id into a window's hash. Hashes are built one id at a time, so a window's
+ * hash extends its prefix's: matching walks forward and stops when no key starts that way. */
 static inline uint64_t hmix(uint64_t h, uint16_t x) {
     uint64_t v = (uint64_t)(x + 1) * 0x9e3779b97f4a7c15ull;
     v ^= v &gt;&gt; 29;
@@ -4593,8 +4736,11 @@ static int32_t hget(uint64_t h) {
             is <code>0.1.0</code> in any program. And <code>sb_loop</code> recognizes the loops a loop form can run: up to 16 instructions, closed by a
             compare-and-branch (or a <code>br</code> after an exit) back to the start, no branch landing inside, exits only forward.
         </p>
-<pre><code class="language-c">/* the slot classes of the instructions at[0..n) (classes numbered by first occurrence; the fields of
- * each instruction's key form, in bit order), as the generator numbers them: their count, or -1 */
+<pre><code class="language-c">/* Which slot fields of the instructions at[0..n) name the same slot. Each slot-field occurrence gets
+ * a class, numbered by first occurrence, instructions in order and fields by bit: in `a = b + c;
+ * d = a * a` the fields a b c d a a get 0 1 2 3 0 0. A variant or loop form is generated for one
+ * such pattern, so it can keep each class in a C variable. Returns the number of occurrences, or -1
+ * past 64. */
 static int slot_part(const size_t *at, size_t n, uint8_t *part) {
     uint16_t vals[64];
     int nv = 0, p = 0;
@@ -4622,10 +4768,11 @@ static inline size_t branch_target(size_t i, size_t len) {
     return RELOCATED ? (size_t)((const W *)CODE[i + len - 1].p - CODE) : (size_t)CODE[i + len - 1].u;
 }
 
-/* A loop ending at instruction i (a compare-and-branch back to t, or a `br` back to t after at least
- * one exit), with no label between and nothing else that transfers control but compare-and-branches
- * out past i, at most 16 instructions: its start t, its instructions' key ids, and the class of each
- * slot-field occurrence. */
+/* Is the instruction at i the end of a loop one handler can run whole? It must branch back to t
+ * (a compare-and-branch, or a `br` when the loop has an exit). Between t and i: at most 16
+ * instructions, no other branch target, nothing that writes a pinned register, and no control
+ * transfer but compare-and-branches out past i. If so: its start t, its instructions' key ids (comp,
+ * nc) and the class of each slot-field occurrence (part, np). */
 static int sb_loop(size_t i, size_t *t_, uint16_t *comp, int *nc, uint8_t *part, int *np) {
     uint16_t h = BH[i];
     int isbr = h == HID_h_br;
@@ -4660,12 +4807,14 @@ static int sb_loop(size_t i, size_t *t_, uint16_t *comp, int *nc, uint8_t *part,
             contains a branch target, matching restarts at that target, so code that branches into the middle gets fused windows of its own.
         </p>
 <pre><code class="language-c">/* Fusion. Each key (a sequence of key ids) has a superinstruction (KEY_FN; 0 for a key that only names a
- * loop) and forms: handlers for the same components with given slot classes (FORM_PART), either a variant
- * (slots read once into variables, written through) or a whole loop (FORM_LOOP: slots in variables, stored
- * at exit). Going through the instructions in order, at each one: a single-block loop that starts there and
- * has a loop form for its key and classes runs as that form, and matching goes on after the loop;
- * otherwise the longest window that is a key runs as its superinstruction, or as the variant for the
- * window's classes. */
+ * loop) and forms: handlers for the same components with given slot classes (FORM_PART). A form is
+ * either a variant (each slot read once into a variable, writes going through to the frame) or a whole
+ * loop (FORM_LOOP: slots in variables for the whole loop, stored at exit). Going through the
+ * instructions in order, at each one:
+ *   - a single-block loop that starts there, with a loop form for its key and classes, runs as that
+ *     form, and matching goes on after the loop;
+ *   - otherwise the longest window that is a key runs as the variant for the window's classes if there
+ *     is one, else as the key's superinstruction. */
 static void patch(void) {
     if (!NKEY) return;
     /* Every key, and every prefix of one, in a hash table twice the size of all their components. */
@@ -4800,6 +4949,7 @@ static void patch(void) {
         CISTART = NCODE + 1;
     }
     ISTART[NCODE] = 1;
+    /* branch targets and function entries: where a window must break */
     for (size_t i = 0; i &lt; NRELOC; i++) ISTART[CODE[RELOC[i]].u] |= 2;
     for (uint32_t i = 0; i &lt; NFN; i++) ISTART[FN[i].entry_idx] |= 2;
     if (NCODE + 2 &gt; CCODE) {
@@ -4807,6 +4957,7 @@ static void patch(void) {
         CODE = realloc(CODE, CCODE * sizeof *CODE);
     } /* dispatch reads the word after the last instruction */
     CODE[NCODE].u = CODE[NCODE + 1].u = 0;
+    /* each instruction's base handler id, kept in BH, and its handler in the code */
     BH = calloc(NCODE + 1, sizeof *BH);
     for (size_t i = 0; i &lt; NCODE; i++)
         if (ISTART[i] &amp; 1) {

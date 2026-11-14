@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 REPO = os.path.expanduser('~/repos/wint')
-COMMIT = '146968e'
+COMMIT = '82bc590'
 COVERED = ('wint.c', 'gen_rir.py', 'ops.py')  # every line of these must appear exactly once
 LANG = {'.c': 'c', '.py': 'python', '.h': 'c'}
 DIRECTIVE = re.compile(r'^\s*<!-- code (\S+) (\d+)-(\d+) -->\s*$')
