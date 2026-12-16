@@ -13,13 +13,15 @@ from matplotlib.colors import LogNorm  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 IMG = ROOT / "img/data_driven_interpreting"
+# the same settings as lib.py (the conformal_sphere figures): STIX lettering, no top or right spines
 plt.rcParams.update({"figure.dpi": 100, "savefig.dpi": 150, "font.size": 11,
                      "font.family": "STIXGeneral", "mathtext.fontset": "stix",
                      "axes.spines.top": False, "axes.spines.right": False})
 P = 27
 OPCODES, REGISTER = 13_146_758, 6_112_166      # all code in the 27 replays, as Wasm opcodes and as wint's register instructions
 PER = OPCODES / REGISTER                        # Wasm opcodes per register instruction
-BLUE, GREY = "#1f5aa6", "0.45"
+BLUE, GREY = "#1f5aa6", "0.45"   # blue only for the heatmap's scale; lines are black, like the blog's other figures
+LINE = "k"
 ARROW = dict(arrowstyle="-", lw=0.8, color="0.3")
 
 
@@ -34,7 +36,7 @@ def shared_pct(t):
     return ks, 100 * sh / tot
 
 
-def heatmap(ax, fig, t, title, xlabel):
+def heatmap(ax, fig, t, xlabel):
     K = max(t)
     grid = np.zeros((P, K))
     for k, c in t.items():
@@ -47,7 +49,6 @@ def heatmap(ax, fig, t, title, xlabel):
     ax.set_yticks([1, 5, 10, 15, 20, 25, 27])
     ax.set_xticks([1, 8, 16, 24, 32, 40, 48, 56, 64])
     fig.colorbar(im, ax=ax, pad=0.02).set_label("distinct windows")
-    ax.set_title(title, fontsize=11.5)
 
 
 def mark(bx, ks, v, at, dy=6):
@@ -62,7 +63,7 @@ def figure(path, top, bottom):
     fig, (ax, bx) = plt.subplots(2, 1, figsize=(7.2, 7.4), gridspec_kw={"height_ratios": [3, 1.3], "hspace": 0.32})
     top(ax, fig)
     bottom(bx)
-    fig.savefig(path, bbox_inches="tight")
+    fig.savefig(path, transparent=True, bbox_inches="tight", pad_inches=0.04)  # (as lib.save)
     print(path)
 
 
@@ -71,8 +72,7 @@ IMG.mkdir(parents=True, exist_ok=True)
 
 
 def wasm_top(ax, fig):
-    heatmap(ax, fig, wasm, "Every window of k opcodes in the 27 replays, by how many programs contain it",
-            "window length (opcodes)")
+    heatmap(ax, fig, wasm, "window length (opcodes)")
     ax.annotate("memcpy", xy=(63, 18), xytext=(52, 22.5), fontsize=10, arrowprops=ARROW, color="0.15")
     ax.annotate("malloc, free,\nlong double helpers", xy=(63, 12), xytext=(41, 15.6), fontsize=10,
                 arrowprops=ARROW, color="0.15")
@@ -81,7 +81,7 @@ def wasm_top(ax, fig):
 
 def wasm_bottom(bx):
     ks, v = shared_pct(wasm)
-    bx.plot(ks, v, color=BLUE, lw=1.6)
+    bx.plot(ks, v, color=LINE, lw=1.4)
     mark(bx, ks, v, (2, 4, 8, 16, 64))
     bx.set_xlim(0.5, 64.5)
     bx.set_ylim(0, 100)
@@ -91,8 +91,7 @@ def wasm_bottom(bx):
 
 
 def rir_top(ax, fig):
-    heatmap(ax, fig, rir, "The same, over wint's register code: windows of k register instructions",
-            "window length (register instructions)")
+    heatmap(ax, fig, rir, "window length (register instructions)")
     ax.annotate("memcpy", xy=(31, 18), xytext=(38, 22.5), fontsize=10, arrowprops=ARROW, color="0.15")
     ax.annotate("Emscripten runtime\nand raylib tools", xy=(63, 9.5), xytext=(41, 15.6), fontsize=10,
                 arrowprops=ARROW, color="0.15")
@@ -104,9 +103,9 @@ def rir_bottom(bx):
     kr, vr = shared_pct(rir)
     x = kr * PER
     keep = x <= 64.5
-    bx.plot(x[keep], vr[keep], color=BLUE, lw=1.6, label=f"register instructions (1 = {PER:.2f} opcodes)")
+    bx.plot(x[keep], vr[keep], color=LINE, lw=1.4, label=f"register instructions (1 = {PER:.2f} opcodes)")
     for k in (1, 2, 4, 8):
-        bx.plot([x[k - 1]], [vr[k - 1]], "o", ms=3, color=BLUE)
+        bx.plot([x[k - 1]], [vr[k - 1]], "o", ms=3, color=LINE)
         bx.annotate(f"{vr[k - 1]:.0f}%", xy=(x[k - 1], vr[k - 1]), xytext=(x[k - 1] + 1.2, vr[k - 1] + 6),
                     fontsize=9.5, color="0.15")
     bx.set_xlim(0.5, 64.5)

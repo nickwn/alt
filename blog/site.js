@@ -2,6 +2,7 @@
 // table of contents and previous/next links. Posts are listed here, newest first.
 (function () {
     var POSTS = [
+        ['data_driven_interpreting.html', 'Data Driven Interpreting', 'December 2026'],
         ['conformal_sphere.html', 'Conformal Maps to the Sphere from Laplace Eigenfunctions', 'November 2026'],
         ['exact_predicates.html', 'Adaptive Exact Predicates in Distance Space', 'October 2026'],
         ['more_delaunay.html', 'Even More Delaunay Triangulation', 'September 2025'],
